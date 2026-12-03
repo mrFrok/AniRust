@@ -407,7 +407,7 @@ mod tests {
         // runtime cache; four is the measured optimum.
         assert_eq!(
             offline_streams(Backend::TensorRt),
-            cpu_parallelism().min(4).max(1)
+            cpu_parallelism().clamp(1, 4)
         );
     }
 

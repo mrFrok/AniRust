@@ -144,12 +144,10 @@ pub fn watch_window(window: &crate::MainWindow, multiplier: impl Fn() -> f32 + '
                 pending = true;
                 window.with_winit_window(|native| native.request_redraw());
             }
-            WindowEvent::RedrawRequested => {
-                // A native DPI change can overwrite the Slint scale factor.
-                if pending {
-                    pending = false;
-                    apply_ui_scale(window, multiplier());
-                }
+            // A native DPI change can overwrite the Slint scale factor.
+            WindowEvent::RedrawRequested if pending => {
+                pending = false;
+                apply_ui_scale(window, multiplier());
             }
             _ => {}
         }
