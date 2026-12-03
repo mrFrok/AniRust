@@ -20,6 +20,10 @@ export global Tint {
     out property <bool> dark:
         Scheme.appearance == Appearance.dark
         || Scheme.appearance == Appearance.amoled
+        // The glass theme is the dark ramp whatever the desktop is set to, so
+        // its washes have to be the deep ones too — otherwise the rail's
+        // capsule turns pale pink on a dark window.
+        || Scheme.appearance == Appearance.transparent
         || (Scheme.appearance == Appearance.system && Palette.color_scheme == ColorScheme.dark);
 
     out property <color> coral-bg: root.dark ? #382027 : #FDEBEE;

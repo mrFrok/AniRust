@@ -130,26 +130,88 @@ pub fn refresh_rate(window: &slint::Window) -> Option<f64> {
         .filter(|fps| *fps > 1.0)
 }
 
-/// Applies the saved multiplier once the native window has its DPI. A native
-/// DPI change can overwrite the Slint factor, so apply it again before drawing.
-pub fn watch_ui_scale(window: &slint::Window, multiplier: impl Fn() -> f32 + 'static) {
+/// Apply native settings before drawing, once the window and its DPI exist.
+pub fn watch_window(window: &crate::MainWindow, multiplier: impl Fn() -> f32 + 'static) {
+    use slint::ComponentHandle;
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
+    #[cfg(target_os = "linux")]
+    let mut glass = watch_glass(window);
     let mut pending = true;
-    window.on_winit_window_event(move |window, event| {
+    window.window().on_winit_window_event(move |window, event| {
         match event {
             WindowEvent::ScaleFactorChanged { .. } => {
                 pending = true;
                 window.with_winit_window(|native| native.request_redraw());
             }
-            WindowEvent::RedrawRequested if pending => {
-                pending = false;
-                apply_ui_scale(window, multiplier());
+            WindowEvent::RedrawRequested => {
+                // A native DPI change can overwrite the Slint scale factor.
+                if pending {
+                    pending = false;
+                    apply_ui_scale(window, multiplier());
+                }
             }
             _ => {}
         }
+        #[cfg(target_os = "linux")]
+        glass(event);
         EventResult::Propagate
     });
+}
+
+#[cfg(target_os = "linux")]
+fn watch_glass(
+    window: &crate::MainWindow,
+) -> impl FnMut(&slint::winit_030::winit::event::WindowEvent) + 'static {
+    use futures::FutureExt;
+    use slint::ComponentHandle;
+    use slint::winit_030::{WinitWindowAccessor, winit::event::WindowEvent};
+
+    use crate::{Appearance, window_glass::Glass};
+
+    let weak = window.as_weak();
+    let mut glass = None;
+    let mut probed = false;
+    let mut blur_on = false;
+    move |event| {
+        match event {
+            WindowEvent::CloseRequested => {
+                // Release the native Wayland window before Slint hides it.
+                glass = None;
+                probed = false;
+                blur_on = false;
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(window) = weak.upgrade() else { return };
+                let selected = window.get_appearance() == Appearance::Transparent;
+                if selected && !probed {
+                    let Some(Ok(native)) = window.window().winit_window().now_or_never() else {
+                        return;
+                    };
+                    probed = true;
+                    glass = Glass::new(native);
+                    // Full transparency only where something blurs what is
+                    // behind it: the interface would otherwise be white text
+                    // on a sharp wallpaper. KWin says so through its protocol;
+                    // Hyprland blurs translucent windows by itself, and says
+                    // nothing through a protocol, so its session marker is the
+                    // only signal there is.
+                    let blurs = glass.as_ref().is_some_and(Glass::can_blur)
+                        || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+                    window.set_native_glass(glass.is_some() && blurs);
+                    window.set_glass_blur_available(glass.as_ref().is_some_and(Glass::can_blur));
+                }
+                let wanted = selected && window.get_compositor_blur();
+                if wanted != blur_on
+                    && let Some(glass) = &mut glass
+                {
+                    glass.set_blur(wanted);
+                    blur_on = wanted;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn apply_ui_scale(window: &slint::Window, multiplier: f32) {

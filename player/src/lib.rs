@@ -1061,6 +1061,20 @@ impl Player {
             .sum()
     }
 
+    /// How far the sound and the picture have parted, in seconds, positive
+    /// when the audio is ahead.
+    ///
+    /// mpv's own measure of the same thing its status line prints as "A-V".
+    /// Read here rather than acted on: correcting it means moving the delay
+    /// the viewer may also have set by hand, which the interface owns.
+    #[must_use]
+    pub fn avsync(&self) -> Option<f64> {
+        self.mpv
+            .get_property::<f64>("avsync")
+            .ok()
+            .filter(|secs| secs.is_finite())
+    }
+
     /// The source's own frame rate.
     #[must_use]
     pub fn source_fps(&self) -> Option<f64> {

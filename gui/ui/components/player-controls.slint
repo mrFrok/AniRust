@@ -70,23 +70,60 @@ export component IconButton inherits Rectangle {
 export component SeekBar inherits Rectangle {
     in property <float> position;     // 0..1
     in property <float> buffered;     // 0..1
-    /// Fires continuously while dragging, so the picture follows the thumb.
+    /// The bar asks for a change on every pointer move instead of once on
+    /// release: for loudness, where a change is cheap. A seek is a restart of
+    /// the whole video pipeline, so it waits for the release.
+    in property <bool> live-update: false;
+    /// Fires while the pointer moves when `live-update` is on.
+    callback preview(float);
+    /// Fires once, on release.
     callback seek(float);
-    /// True while the pointer is down, so the caller stops overwriting the
-    /// position from the player's clock mid-drag.
+    /// True while the bar follows the pointer and until the position it asked
+    /// for has arrived, so the caller holds its clock-based labels rather than
+    /// showing the place being left behind.
     callback scrubbing(bool);
 
     height: 24px;
     background: transparent;
 
-    property <bool> dragging: false;
-    property <float> drag-position: 0.0;
-    /// While dragging, the bar follows the pointer rather than the clock —
-    /// otherwise the handle fights the hand and jitters.
-    property <float> shown: root.dragging ? root.drag-position : root.position;
+    private property <bool> dragging: false;
+    private property <float> drag-position: 0.0;
+    private property <float> pending: -1.0;
+    // Close enough to the picked position to call it arrived. A fraction of
+    // the duration, so it has to be tight: at a tenth of a percent a second
+    // and a half of an episode is inside it, while a seek of a few seconds
+    // still reads as "not there yet".
+    private property <float> seek-tolerance: 0.0008;
+    private property <int> pending-ticks: 0;
+    // At four updates per second, 40 ticks give the neural filters about
+    // ten seconds to reinitialize before we fall back to the player's clock.
+    private property <int> pending-limit: 40;
+    private property <bool> scrub-active: !root.live-update
+        && (root.dragging || root.pending >= 0);
+    private property <float> shown: root.dragging ? root.drag-position
+        : root.pending >= 0 ? root.pending : root.position;
 
     property <length> bar-height: touch.has-hover || root.dragging ? 5px : 3px;
     animate bar-height { duration: Motion.standard-duration; easing: Motion.standard; }
+
+    changed scrub-active => { root.scrubbing(root.scrub-active); }
+
+    changed position => {
+        if (root.pending >= 0) {
+            root.pending-ticks += 1;
+            if (Math.abs(root.position - root.pending) < root.seek-tolerance
+                || root.pending-ticks >= root.pending-limit) {
+                root.pending = -1.0;
+            }
+        }
+    }
+
+    // A paused or stalled clock may never change, even while Rust polls it.
+    Timer {
+        interval: root.pending-limit * 250ms;
+        running: root.pending >= 0;
+        triggered => { root.pending = -1.0; }
+    }
 
     track := Rectangle {
         y: (parent.height - root.bar-height) / 2;
@@ -132,16 +169,22 @@ export component SeekBar inherits Rectangle {
         mouse-cursor: pointer;
 
         pointer-event(event) => {
-            if (event.button == PointerEventButton.left) {
+            if (event.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            } else if (event.button == PointerEventButton.left) {
                 if (event.kind == PointerEventKind.down) {
-                    root.dragging = true;
-                    root.scrubbing(true);
                     root.drag-position = clamp(self.mouse-x / root.width, 0.0, 1.0);
-                    root.seek(root.drag-position);
-                }
-                if (event.kind == PointerEventKind.up) {
+                    root.dragging = true;
+                    root.pending = -1.0;
+                    if (root.live-update) { root.preview(root.drag-position); }
+                } else if (event.kind == PointerEventKind.up && root.dragging) {
+                    root.drag-position = clamp(self.mouse-x / root.width, 0.0, 1.0);
+                    if (!root.live-update) {
+                        root.pending-ticks = 0;
+                        root.pending = root.drag-position;
+                    }
                     root.dragging = false;
-                    root.scrubbing(false);
+                    root.seek(root.drag-position);
                 }
             }
         }
@@ -149,7 +192,7 @@ export component SeekBar inherits Rectangle {
         moved => {
             if (root.dragging) {
                 root.drag-position = clamp(self.mouse-x / root.width, 0.0, 1.0);
-                root.seek(root.drag-position);
+                if (root.live-update) { root.preview(root.drag-position); }
             }
         }
     }

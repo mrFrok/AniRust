@@ -17,6 +17,7 @@ export global Tr {
     in-out property <string> lang: "en";
 
     // ---- player ----------------------------------------------------------
+    out property <string> player-section: lang == "ru" ? "Плеер" : "Player";
     out property <string> play: lang == "ru" ? "Воспроизвести" : "Play";
     out property <string> pause: lang == "ru" ? "Пауза" : "Pause";
     out property <string> back-10: lang == "ru" ? "Назад 10 с" : "Back 10s";
@@ -75,6 +76,15 @@ export global Tr {
         : "The episode starts over instead of going on to the next. Key R.";
     out property <string> picture-sheet: lang == "ru" ? "Улучшения" : "Enhancements";
     out property <string> neural-engine: lang == "ru" ? "Нейросети" : "Neural networks";
+    out property <string> upscale-network: lang == "ru" ? "Сеть апскейла" : "Upscaling network";
+    out property <string> upscale-network-hint: lang == "ru"
+        ? "Real-ESRGAN резче и всегда доступен; AnimeJaNai легче, но требует TensorRT. «Авто» один раз замерит обе на этой машине и выберет ту, что успевает."
+        : "Real-ESRGAN is sharper and always available; AnimeJaNai is lighter but needs TensorRT. Auto measures both once on this machine and picks the one that keeps up.";
+    out property <string> upscale-network-anime: "AnimeJaNai";
+    out property <string> upscale-network-esrgan: "Real-ESRGAN";
+    out property <string> upscale-network-auto: lang == "ru" ? "Авто" : "Auto";
+    out property <string> recommended-engine-hint: lang == "ru"
+        ? "Рекомендуется: " : "Recommended: ";
     out property <string> engine-vulkan: lang == "ru" ? "Vulkan · любая видеокарта" : "Vulkan · any GPU";
     out property <string> engine-tensorrt: lang == "ru" ? "TensorRT · NVIDIA RTX" : "TensorRT · NVIDIA RTX";
     out property <string> tensorrt-needed: lang == "ru"
@@ -204,6 +214,7 @@ export global Tr {
     out property <string> audio-delay: lang == "ru" ? "Задержка звука, с" : "Audio delay, s";
     out property <string> subtitle-delay: lang == "ru" ? "Задержка субтитров, с" : "Subtitle delay, s";
     out property <string> subtitle-size: lang == "ru" ? "Размер" : "Size";
+    out property <string> subtitle-size-label: lang == "ru" ? "Размер субтитров" : "Subtitle size";
     out property <string> reset: lang == "ru" ? "Сбросить" : "Reset";
     out property <string> normalize: lang == "ru" ? "Выравнивать громкость" : "Even out loudness";
     out property <string> normalize-hint: lang == "ru"
@@ -513,10 +524,18 @@ export global Tr {
     out property <string> discord-presence-why: lang == "ru"
         ? "Друзья увидят название, серию и время просмотра. Данные идут только в запущенный Discord."
         : "Friends see the title, the episode and the time left. The data goes only to a running Discord.";
-    out property <string> translucent-window: lang == "ru" ? "Прозрачность окна" : "Window transparency";
-    out property <string> translucent-why: lang == "ru"
-        ? "Размытие фона зависит от оконного менеджера"
-        : "Background blur depends on your window manager";
+    out property <string> window-blur: lang == "ru" ? "Размытие за окном" : "Background blur";
+    out property <string> window-blur-system: lang == "ru" ? "Системное" : "System";
+    out property <string> window-blur-off: lang == "ru" ? "Без размытия" : "Off";
+    out property <string> window-blur-why: lang == "ru"
+        ? "Размытие выполняет композитор, если у него включён этот эффект."
+        : "The compositor blurs the background when its blur effect is enabled.";
+    out property <string> window-blur-desktop: lang == "ru"
+        ? "Настраивается только в композиторе, если он поддерживает размытие окон."
+        : "Configure this in your compositor if it supports window blur.";
+    out property <string> appearance-glass-fallback: lang == "ru"
+        ? "Прозрачность рабочего стола недоступна. Используется тёмная стеклянная палитра."
+        : "Desktop transparency is unavailable. The app uses a dark glass palette.";
     out property <string> force-4k: lang == "ru" ? "Рендер в 4K" : "Render at 4K";
     out property <string> force-4k-hint: lang == "ru"
         ? "Апскейл всегда до 3840×2160, а не до размера окна. Картинка детальнее, видеокарте тяжелее."
@@ -708,6 +727,7 @@ export global Tr {
     out property <string> appearance-light: lang == "ru" ? "Светлая" : "Light";
     out property <string> appearance-dark: lang == "ru" ? "Тёмная" : "Dark";
     out property <string> appearance-amoled: lang == "ru" ? "AMOLED" : "AMOLED";
+    out property <string> appearance-transparent: lang == "ru" ? "Прозрачная" : "Transparent";
 
     // Each language under its own name, which is how someone who cannot read
     // the other one finds theirs.

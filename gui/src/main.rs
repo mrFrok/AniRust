@@ -44,6 +44,8 @@ mod standing;
 mod tasks;
 mod update;
 mod video;
+#[cfg(target_os = "linux")]
+mod window_glass;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -54,6 +56,7 @@ use slint::ComponentHandle;
 
 use anirust_api::{Client, EpisodeSort};
 use anirust_extract::{Registry, ResolvedStream};
+use anirust_player::frames::UpscaleNetwork;
 use anirust_player::{
     Backend, Enhancement, FrameGeneration, MediaSource, Mlrt, Networks, PictureAdjust,
     PlaybackState, Player, PlayerConfig, RifeInstall, RifeModel, TargetRate, Track, TrackKind,
@@ -96,6 +99,11 @@ fn main() -> Result<()> {
             .with_writer(std::io::stderr)
             .init();
         bench::child_main(&args.next().unwrap_or_default());
+        return Ok(());
+    }
+    // Which upscaling network this machine can carry, measured once.
+    if first.as_deref() == Some(bench::AUTO_FLAG) {
+        bench::auto_child_main(&args.next().unwrap_or_default());
         return Ok(());
     }
 
@@ -376,9 +384,13 @@ fn wire_preferences(
 ) {
     let preferences = held.get();
     show_language(window, preferences.language);
+    // Nothing is see-through until the window exists and its compositor has
+    // been asked: see `desktop::watch_glass`. A clear background on a surface
+    // without alpha paints black, so the theme starts painted.
+    window.set_native_glass(false);
     show_appearance(window, preferences.appearance);
     show_accent(window, preferences.accent);
-    window.set_translucent(preferences.translucent);
+    window.set_compositor_blur(preferences.compositor_blur);
     window.set_remember_player(preferences.player.remember);
     window.set_discord_available(presence.configured());
     window.set_discord_presence(preferences.discord_presence);
@@ -396,7 +408,7 @@ fn wire_preferences(
         }
     });
     window.set_ui_scale_choice(preferences.ui_scale.min(preferences::UI_SCALES.len() - 1) as i32);
-    desktop::watch_ui_scale(window.window(), {
+    desktop::watch_window(window, {
         let held = Rc::clone(held);
         move || preferences::ui_scale_factor(held.get().ui_scale)
     });
@@ -427,15 +439,19 @@ fn wire_preferences(
             preferences.save();
         }
     });
-    window.on_set_translucent({
+    window.on_set_compositor_blur({
         let held = Rc::clone(held);
         let weak = window.as_weak();
         move |on| {
             let Some(window) = weak.upgrade() else { return };
             let mut preferences = held.get();
-            preferences.translucent = on;
+            if preferences.compositor_blur == on {
+                return;
+            }
+            preferences.compositor_blur = on;
             held.set(preferences);
-            window.set_translucent(on);
+            window.set_compositor_blur(on);
+            window.window().request_redraw();
             preferences.save();
         }
     });
@@ -519,6 +535,7 @@ fn show_appearance(window: &MainWindow, chosen: preferences::Appearance) {
         preferences::Appearance::Light => Appearance::Light,
         preferences::Appearance::Dark => Appearance::Dark,
         preferences::Appearance::Amoled => Appearance::Amoled,
+        preferences::Appearance::Transparent => Appearance::Transparent,
     });
     window.set_appearance_choice(chosen.index());
 }
@@ -1603,7 +1620,7 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
     window.on_enhance_download({
         let app = Rc::clone(app);
         let weak = weak.clone();
-        move |index, resolution, rate, profile| {
+        move |index, resolution, rate, profile, network| {
             let Some(window) = weak.upgrade() else { return };
             let profile = profiles[(profile.max(0) as usize).min(profiles.len() - 1)];
             let mut prefs = app.prefs.get();
@@ -1619,6 +1636,10 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
                 rate: rate.clamp(0, 4) as usize,
                 display_millihz: desktop::refresh_rate(window.window())
                     .map_or(0, |hz| (hz * 1000.0).round() as u32),
+                // Whatever the dialog was left on, not the global setting: a
+                // single file may deserve the sharper network even where the
+                // player runs the lighter one.
+                network: UpscaleNetwork::at(network.max(0) as usize),
             };
             downloads::enhance(&window, &app.queue, index.max(0) as usize, choice);
         }
@@ -2413,6 +2434,10 @@ fn start(
     *playing.borrow_mut() = Some(stream);
     // A different file: whatever the menus list now belongs to the last one.
     settings.tracks_stale.set(true);
+    // And any drift answered on the last file says nothing about this one.
+    settings.reset_sync();
+    // A new episode starts playing, whatever the last one was doing.
+    settings.pause_wanted.set(None);
 }
 
 /// Turns one episode URL into a stream, through an extractor when a host
@@ -2512,6 +2537,16 @@ struct Settings {
     engine: Cell<usize>,
     /// Real-ESRGAN doubling the picture first. vs-mlrt only.
     neural_upscale: Cell<bool>,
+    /// Which network doubles the picture: 0 Real-ESRGAN, 1 AnimeJaNai, 2
+    /// automatic — a position in [`UpscaleNetwork::ALL`].
+    upscale_network: Cell<usize>,
+    /// The measured choice for automatic: 0 not measured, 1 Real-ESRGAN,
+    /// 2 AnimeJaNai.
+    auto_network: Cell<usize>,
+    /// The engine that measurement belongs to.
+    auto_engine: Cell<usize>,
+    /// Whether the measuring child has been started this session.
+    auto_started: Cell<bool>,
     /// Which vs-mlrt backends the menu offers: those whose plugin the
     /// program carries, for a GPU the machine has ([`offered_engines`]).
     offered: [bool; 3],
@@ -2549,6 +2584,39 @@ struct Settings {
     tracks_stale: Cell<bool>,
     /// Failure count when the saved file was sent to mpv.
     local_load_failures: Cell<u64>,
+    /// The A/V drift being answered by `audio-delay` — see [`SyncFix`].
+    sync: RefCell<SyncFix>,
+    /// A seek paused playback, which has to start again once the picture for
+    /// the new place is actually there — see [`begin_seek`].
+    seek_resume: Cell<bool>,
+    /// Where that seek is going, and when it was asked for.
+    seek_target: Cell<Option<Duration>>,
+    /// The frame counter when the seek was asked for.
+    seek_frame_mark: Cell<Option<u64>>,
+    seek_since: Cell<Option<std::time::Instant>>,
+    /// The pause state the viewer asked for, the state the player was in when
+    /// they asked, and when. mpv's core stands still while the neural filters
+    /// load, so its answer arrives seconds late; until it does, the button
+    /// shows what was asked rather than what it was showing before.
+    pause_wanted: Cell<Option<(bool, PlaybackState, std::time::Instant)>>,
+}
+
+/// The drift between sound and picture this player has answered by itself.
+///
+/// Kept apart from the delay the viewer set by hand: that one is theirs and is
+/// remembered, this one is a measurement and lasts as long as the episode.
+#[derive(Debug, Default)]
+struct SyncFix {
+    /// What has been added to `audio-delay` to answer the drift.
+    applied: f64,
+    /// The step applied last, and how large the drift was when it was.
+    step: f64,
+    before: f64,
+    /// Since when an uncorrected drift has been seen.
+    seen: Option<std::time::Instant>,
+    /// Set when a correction made the drift larger: the measurement cannot be
+    /// trusted after that, so no further one is attempted.
+    refused: bool,
 }
 
 impl Settings {
@@ -2556,6 +2624,8 @@ impl Settings {
     fn from_preferences(kept: preferences::PlayerPreferences) -> Self {
         let offered = offered_engines(Backend::ALL.map(Mlrt::ships), gpus::vendors());
         let tier = gpus::tier();
+        let engine = engine_kept(kept.engine, &offered);
+        let auto_network = bench::cached_auto_network(engine).unwrap_or(0);
         let rife_height = if kept.rife_height > 0 {
             kept.rife_height
                 .min(if tier == gpus::Tier::Small { 720 } else { 1080 })
@@ -2582,8 +2652,12 @@ impl Settings {
             rife_height: Cell::new(rife_height),
             tier,
             rife: RifeInstall::find(),
-            engine: Cell::new(engine_kept(kept.engine, &offered)),
+            engine: Cell::new(engine),
             neural_upscale: Cell::new(kept.neural_upscale),
+            upscale_network: Cell::new(kept.upscale_network.min(UpscaleNetwork::ALL.len() - 1)),
+            auto_network: Cell::new(auto_network),
+            auto_engine: Cell::new(engine),
+            auto_started: Cell::new(false),
             offered,
             mlrt: RefCell::new(Backend::ALL.map(Mlrt::find)),
             runtime_fetching: Cell::new(false),
@@ -2599,6 +2673,12 @@ impl Settings {
             last_subtitle: Cell::new(None),
             tracks_stale: Cell::new(true),
             local_load_failures: Cell::new(0),
+            sync: RefCell::new(SyncFix::default()),
+            seek_resume: Cell::new(false),
+            seek_target: Cell::new(None),
+            seek_frame_mark: Cell::new(None),
+            seek_since: Cell::new(None),
+            pause_wanted: Cell::new(None),
         }
     }
 }
@@ -2629,6 +2709,12 @@ impl Settings {
         if !load.neural_upscale {
             self.neural_upscale.set(false);
         }
+    }
+
+    /// Forgets the A/V correction, so the next measurement starts again from
+    /// the delay the viewer set.
+    fn reset_sync(&self) {
+        *self.sync.borrow_mut() = SyncFix::default();
     }
 
     /// The frame generation the menus are set to, if any and if possible.
@@ -2708,7 +2794,25 @@ impl Settings {
             frames,
             upscale: self.on_mlrt() && self.neural_upscale.get(),
             upscale_max_height: self.upscale_limit(),
+            network: match UpscaleNetwork::at(self.upscale_network.get()) {
+                // Until the one-time measurement lands, the light network is
+                // the safe choice; if it is not installed the script falls
+                // back to Real-ESRGAN anyway.
+                UpscaleNetwork::Auto => match self.auto_network.get() {
+                    1 => UpscaleNetwork::Esrgan,
+                    _ => UpscaleNetwork::Anime,
+                },
+                chosen => chosen,
+            },
         }
+    }
+
+    /// Whether the picture goes through the neural filters.
+    ///
+    /// mpv tears a VapourSynth script down and evaluates it again on every
+    /// seek; with TensorRT that is seconds before a frame comes back.
+    fn neural_picture(&self) -> bool {
+        !self.enhancement().is_empty()
     }
 
     /// The tallest source the hierarchy of card and network allows.
@@ -2727,7 +2831,11 @@ impl Settings {
     /// [`Self::upscale_max_height`] with the network's own ceiling.
     fn upscale_limit(&self) -> u32 {
         use anirust_player::frames::light_upscale;
-        let network = if self.on_tensorrt() && light_upscale::installed().is_some() {
+        let chosen = UpscaleNetwork::at(self.upscale_network.get());
+        let network = if chosen != UpscaleNetwork::Esrgan
+            && self.on_tensorrt()
+            && light_upscale::installed().is_some()
+        {
             light_upscale::MAX_HEIGHT
         } else {
             anirust_player::frames::NEURAL_UPSCALE_MAX_HEIGHT
@@ -2777,17 +2885,11 @@ impl Settings {
 
     /// The upscaling the menus are set to, or none under the neural upscale:
     /// the network has restored the detail and doubled the picture already,
-    /// mpv's own scaler takes it the rest of the way, and Anime4K on top
-    /// only spent the GPU — on 720p sources, enough to tip a 4070 Ti SUPER
-    /// into dropping frames.
+    /// mpv's own scaler takes it the rest of the way, and Anime4K on top only
+    /// spends the GPU — on 720p sources, enough to tip a 4070 Ti SUPER into
+    /// dropping frames. The two are alternatives, never layers.
     fn upscale(&self) -> UpscalePreset {
-        // Ultra asks for both, on purpose: the network, then Anime4K's
-        // strongest quality over what it made. On a small card that is the
-        // one thing certain to drop frames, so there the network works alone
-        // and the Ultra chain is left out.
-        let ultra = self.upscale_quality.get() == UpscaleQuality::ALL.len() - 1
-            && !(self.tier == gpus::Tier::Small && self.neural_upscale.get());
-        if self.on_mlrt() && self.neural_upscale.get() && !ultra {
+        if self.on_mlrt() && self.neural_upscale.get() {
             return UpscalePreset::OFF;
         }
         UpscalePreset::new(
@@ -3044,6 +3146,7 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
             all.player.adaptive = settings.adaptive.get();
             all.player.engine = settings.engine.get();
             all.player.neural_upscale = settings.neural_upscale.get();
+            all.player.upscale_network = settings.upscale_network.get();
             prefs.set(all);
             all.save();
         })
@@ -3079,24 +3182,52 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
     // Everything the viewer changes from here on is queued for the player's
     // own thread: mpv can stand still for seconds while the neural filters
     // load, and a click should never wait that out with the window frozen.
+    let chosen = Rc::clone(settings);
+    let weak = window.as_weak();
     window.on_toggle_pause(move || {
-        player.later("pause", Player::toggle_pause);
+        let Some(window) = weak.upgrade() else { return };
+        // A pause the viewer asked for wins over one a seek asked for: the
+        // seek must not start playing again under their hand.
+        chosen.seek_resume.set(false);
+        chosen.seek_since.set(None);
+        // From the icon on screen, not from mpv's answer: with the neural
+        // filters loading, the core is stood still and mpv repeats what it
+        // said before the click. The click means the other one, and the queue
+        // applies it the moment the core is free.
+        let wanted = !window.get_paused();
+        chosen.pause_wanted.set(Some((
+            wanted,
+            player.status().state,
+            std::time::Instant::now(),
+        )));
+        window.set_paused(wanted);
+        player.later("pause", move |player| player.set_paused(wanted));
     });
 
+    let chosen = Rc::clone(settings);
+    let seeking = Rc::clone(bridge);
     window.on_seek_relative(move |delta| {
         let delta = f64::from(delta);
+        let at = player.status().position.unwrap_or_default().as_secs_f64();
+        let target = Duration::from_secs_f64((at + delta).max(0.0));
+        begin_seek(player, &seeking, &chosen, Some(target));
         player.later("seek", move |player| player.seek_by(delta));
     });
 
+    let chosen = Rc::clone(settings);
+    let seeking = Rc::clone(bridge);
     window.on_seek_fraction(move |fraction| {
         let Some(duration) = player.status().duration else {
             return;
         };
         let target = duration.mul_f64(f64::from(fraction).clamp(0.0, 1.0));
+        begin_seek(player, &seeking, &chosen, Some(target));
         player.later("seek", move |player| player.seek_to(target));
     });
 
     let current = Rc::clone(playing);
+    let chosen = Rc::clone(settings);
+    let seeking = Rc::clone(bridge);
     window.on_skip_opening(move |fixed| {
         let ends_at = if fixed {
             None
@@ -3107,6 +3238,15 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
                 .and_then(|stream| stream.opening)
                 .map(|range| Duration::from_secs(u64::from(range.end)))
         };
+        // Where the player will land, so the pause can end when it does. A
+        // known opening already passed seeks nowhere, and must not pause.
+        let position = player.status().position.unwrap_or_default();
+        let target = match ends_at {
+            Some(end) if end > position => Some(end),
+            Some(_) => None,
+            None => Some(position + Duration::from_secs(anirust_player::DEFAULT_OPENING_SECS)),
+        };
+        begin_seek(player, &seeking, &chosen, target);
         player.later("skip the opening", move |player| {
             player.skip_opening(ends_at)
         });
@@ -3396,6 +3536,9 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
     window.on_step_audio_delay(move |direction| {
         let Some(window) = weak.upgrade() else { return };
         let delay = step_delay(chosen.audio_delay.get(), direction);
+        // The measurement starts over from the delay the viewer picks: what
+        // was added to answer a drift belongs to the old delay.
+        chosen.reset_sync();
         player.later("audio delay", move |player| player.set_audio_delay(delay));
         chosen.audio_delay.set(delay);
         let ru = window.get_lang() == "ru";
@@ -3527,9 +3670,9 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         }
     });
 
-    // The light upscaling network, fetched quietly once a vs-mlrt engine is
-    // there to run it: with it the network doubles 1080p as well as 720p,
-    // fast enough to play. Until it is in, Real-ESRGAN doubles up to 720p.
+    // Which network doubles the picture. Changing it tears the VapourSynth
+    // script down and writes it again — the network is picked when the script
+    // is made, not when a frame goes through it.
     let fetch_light: Rc<dyn Fn()> = {
         let chosen = Rc::clone(settings);
         let http = app.http.clone();
@@ -3560,7 +3703,33 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
             });
         })
     };
-    fetch_light();
+
+    let chosen = Rc::clone(settings);
+    let keep_now = Rc::clone(&keep);
+    let fetching = Rc::clone(&fetch_light);
+    window.on_set_upscale_network(move |index| {
+        let choice = UpscaleNetwork::at(index.max(0) as usize);
+        if chosen.upscale_network.replace(choice.index() as usize) != choice.index() as usize {
+            keep_now();
+            // Picking the fetched network is the moment to fetch it: nothing
+            // downloads it behind the viewer's back, and until it is there the
+            // script falls back to Real-ESRGAN on its own. Auto needs it too,
+            // because one of the two networks it measures is that one.
+            if matches!(choice, UpscaleNetwork::Anime | UpscaleNetwork::Auto) {
+                fetching();
+            }
+            chosen.apply_effects(player);
+        }
+    });
+
+    // Fetched when the viewer asks for it, or now if that is what they chose.
+    // Auto measures it as well, so it needs it in place before the child runs.
+    if matches!(
+        UpscaleNetwork::at(settings.upscale_network.get()),
+        UpscaleNetwork::Anime | UpscaleNetwork::Auto
+    ) {
+        fetch_light();
+    }
 
     // A vendor's runtime, fetched from the vendor when asked. The line on
     // screen follows the download; once it is in, the engine starts using it.
@@ -3835,6 +4004,10 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         bridge.stop();
         current.borrow_mut().take();
         app.now_playing.borrow_mut().take();
+        app.settings.reset_sync();
+        app.settings.seek_resume.set(false);
+        app.settings.seek_since.set(None);
+        app.settings.pause_wanted.set(None);
 
         let Some(window) = weak.upgrade() else { return };
         window.set_playing(false);
@@ -3928,6 +4101,174 @@ fn follow_display(window: &MainWindow, player: &Player, settings: &Settings) {
     if settings.frame_rate.get() >= adapt::RATE_DISPLAY {
         settings.apply_generation(player);
     }
+}
+
+/// Holds the sound while a seek rebuilds the neural filters.
+///
+/// mpv tears the VapourSynth graph down on every seek and evaluates the script
+/// again at the new frame; with TensorRT that takes seconds. The audio side
+/// is ready long before the picture is, and `--video-sync=audio` plays it, so
+/// the viewer hears the new place while still looking at the old one — the
+/// desync that is only ever obvious right after a seek. Pausing first, then
+/// starting again once a frame has actually been drawn for the new place,
+/// keeps the two together and loses nothing of the episode.
+///
+/// Without the neural filters a seek is quick and mpv catches up by itself,
+/// so nothing is paused.
+fn begin_seek(
+    player: &Player,
+    bridge: &VideoBridge,
+    settings: &Settings,
+    target: Option<Duration>,
+) {
+    if !settings.neural_picture() || target.is_none() {
+        return;
+    }
+    settings.seek_since.set(Some(std::time::Instant::now()));
+    settings.seek_frame_mark.set(Some(bridge.frames_drawn()));
+    settings.seek_target.set(target);
+    if player.status().state == PlaybackState::Playing {
+        settings.seek_resume.set(true);
+        settings.pause_wanted.set(Some((
+            true,
+            PlaybackState::Playing,
+            std::time::Instant::now(),
+        )));
+        player.later("pause for the seek", |player| player.set_paused(true));
+    }
+}
+
+/// Starts playback again once the seek has a picture, or gives up waiting.
+///
+/// The clock is the signal: after a paused seek it reads the new place only
+/// when a frame for it has gone through the chain, and the frame counter
+/// confirms that at least one frame reached the surface after the seek was
+/// asked for. A seek with nothing to wait for is not paused at all.
+fn resume_after_seek(
+    player: &Player,
+    bridge: &VideoBridge,
+    status: &anirust_player::Status,
+    settings: &Settings,
+) {
+    /// Long enough for a TensorRT engine at a new resolution to load, short
+    /// enough that a stuck seek does not leave the picture paused for ever.
+    const GIVE_UP: Duration = Duration::from_secs(20);
+    /// As close as a clock gets to the place that was asked for: an exact
+    /// seek lands within a frame or two, and a keyframe-accurate one within
+    /// a second of the target.
+    const ARRIVED: Duration = Duration::from_secs(1);
+
+    if !settings.seek_resume.get() {
+        return;
+    }
+    let drawn = settings
+        .seek_frame_mark
+        .get()
+        .is_some_and(|mark| bridge.frames_drawn() > mark);
+    let arrived = settings
+        .seek_target
+        .get()
+        .zip(status.position)
+        .is_some_and(|(target, at)| at.abs_diff(target) < ARRIVED);
+    let waited = settings
+        .seek_since
+        .get()
+        .is_some_and(|since| since.elapsed() > GIVE_UP);
+    if !(drawn && arrived && status.state == PlaybackState::Paused) && !waited {
+        return;
+    }
+
+    settings.seek_resume.set(false);
+    settings.seek_target.set(None);
+    settings.seek_frame_mark.set(None);
+    settings.seek_since.set(None);
+    if drawn && arrived {
+        tracing::debug!("the picture is at the seek target; starting");
+    } else {
+        tracing::warn!(
+            ?status.position,
+            "no frame came back for the seek in time; starting anyway"
+        );
+    }
+    // The button says "playing" from the moment this is queued: the core may
+    // still be rebuilding the filters, and mpv will not answer for seconds.
+    settings
+        .pause_wanted
+        .set(Some((false, status.state, std::time::Instant::now())));
+    player.later("resume after the seek", |player| player.set_paused(false));
+}
+
+/// Answers a drift between sound and picture that mpv could not.
+///
+/// mpv times the frames against the sound, so a drift that survives is either
+/// the output's own latency — Bluetooth headphones, most often — or two clocks
+/// that disagree. Left alone it lasts the whole episode, so the sound is moved
+/// with `audio-delay`: on top of whatever the viewer set by hand, never
+/// instead of it, and never saved as their choice.
+///
+/// The sign is mpv's own: `avsync` is positive when the audio is ahead, and a
+/// positive delay holds the sound back. One step is applied at a time, and a
+/// step that makes the drift larger is undone and no further one attempted —
+/// obeying a sign that is wrong for someone's output would walk the sound away
+/// instead of back.
+fn correct_sync(player: &Player, status: &anirust_player::Status, settings: &Settings) {
+    /// Below this the drift is smaller than anyone can notice in speech.
+    const THRESHOLD: f64 = 0.08;
+    /// How long a drift has to stay for before it is believed. The first
+    /// moments after a seek or a load are settling, not drifting.
+    const STABLE: Duration = Duration::from_secs(2);
+    /// The largest step one correction takes, so a bad measurement moves the
+    /// sound by a little rather than throwing it to the other side.
+    const STEP_LIMIT: f64 = 0.25;
+
+    let mut fix = settings.sync.borrow_mut();
+    if fix.refused || status.state != PlaybackState::Playing {
+        fix.seen = None;
+        return;
+    }
+    let Some(drift) = status.avsync else {
+        fix.seen = None;
+        return;
+    };
+    if drift.abs() < THRESHOLD {
+        fix.seen = None;
+        return;
+    }
+    let Some(since) = fix.seen else {
+        fix.seen = Some(std::time::Instant::now());
+        return;
+    };
+    if since.elapsed() < STABLE {
+        return;
+    }
+    fix.seen = None;
+
+    if fix.step != 0.0 && drift.abs() > fix.before + 0.02 {
+        fix.applied -= fix.step;
+        fix.refused = true;
+        tracing::warn!(
+            drift,
+            step = fix.step,
+            "the A/V correction went the wrong way; leaving the sound alone"
+        );
+    } else {
+        let step = drift.clamp(-STEP_LIMIT, STEP_LIMIT);
+        fix.applied += step;
+        fix.step = step;
+        fix.before = drift.abs();
+        tracing::info!(
+            drift,
+            applied = fix.applied,
+            "moving the sound back to the picture"
+        );
+    }
+
+    let total = fix.applied;
+    let manual = settings.audio_delay.get();
+    drop(fix);
+    player.later("A/V correction", move |player| {
+        player.set_audio_delay(manual + total)
+    });
 }
 
 /// Lowers the load a step when the machine is dropping frames, if allowed.
@@ -4036,8 +4377,70 @@ fn release_poster(release: &anirust_api::Release) -> Option<String> {
     (!poster.is_empty()).then_some(poster)
 }
 
+/// Pushes what the menus and the settings page reflect, whether or not
+/// anything is playing.
+///
+/// These used to be set only after the early return below, so the general
+/// settings showed defaults — and hid whole rows, like frame generation —
+/// until an episode was opened. They do not depend on a file, so they are
+/// handed over every tick, before the file-specific half of the poll.
+fn show_controls(window: &MainWindow, settings: &Settings) {
+    let ru = window.get_lang() == "ru";
+    window.set_speed_label(format_speed(settings.speed.get()).into());
+    window.set_upscale(settings.upscale_mode.get() as i32);
+    window.set_upscale_quality(settings.upscale_quality.get() as i32);
+    window.set_audio_delay_label(format_delay(settings.audio_delay.get(), ru).into());
+    window.set_subtitle_delay_label(format_delay(settings.subtitle_delay.get(), ru).into());
+    window.set_normalize(settings.normalize.get());
+    window.set_subtitle_scale(settings.subtitle_scale.get() as i32);
+    window.set_ass_override(settings.ass_override.get());
+    window.set_picture(settings.picture.get() as i32);
+    window.set_frame_rate(settings.frame_rate.get() as i32);
+    window.set_rife_model(settings.rife_model.get() as i32);
+    window.set_frames_available(settings.rife.is_some() || settings.on_mlrt());
+    window.set_neural_upscale(settings.on_mlrt() && settings.neural_upscale.get());
+    window.set_upscale_network(settings.upscale_network.get() as i32);
+    window.set_adaptive(settings.adaptive.get());
+    window.set_interpolation(settings.interpolation.get());
+    window.set_quality(settings.quality.get() as i32);
+    window.set_decoder(settings.decoder.get() as i32);
+}
+
+/// Measures which upscaling network this machine can carry, once, when the
+/// automatic choice is in force. The child does the measurement so playback
+/// and the window never wait for it; this only starts it and notices the
+/// answer.
+fn ensure_auto_network(app: &Rc<App>, player: &Player) {
+    let settings = &app.settings;
+    if UpscaleNetwork::at(settings.upscale_network.get()) != UpscaleNetwork::Auto
+        || !settings.neural_upscale.get()
+        || !settings.on_mlrt()
+    {
+        return;
+    }
+    let engine = settings.engine.get();
+    if settings.auto_engine.get() != engine {
+        settings.auto_engine.set(engine);
+        settings.auto_network.set(0);
+        settings.auto_started.set(false);
+    }
+    if settings.auto_network.get() != 0 {
+        return;
+    }
+    if let Some(choice) = bench::cached_auto_network(engine) {
+        settings.auto_network.set(choice);
+        settings.apply_effects(player);
+        return;
+    }
+    if settings.auto_started.replace(true) {
+        return;
+    }
+    bench::spawn_auto_network(engine);
+}
+
 fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
     let player = app.bridge.player();
+    ensure_auto_network(app, player);
     let app = Rc::clone(app);
     let prefs = Rc::clone(&app.prefs);
     let weak = window.as_weak();
@@ -4076,6 +4479,9 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             // below before returning.
             let status = window.get_playing().then(|| player.status());
             update_presence(&window, &app, status.as_ref());
+            // Before the return below: a settings page is read with nothing
+            // playing as often as during an episode.
+            show_controls(&window, &settings);
             let Some(status) = status else {
                 return;
             };
@@ -4090,19 +4496,25 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             let position = status.position.unwrap_or_default();
             let duration = status.duration;
 
-            window.set_position_text(format_time(position).into());
+            // A seek in flight keeps reporting where it was for a moment.
+            // While the bar holds the position the viewer picked, the clock
+            // should not contradict it and jump back first.
+            let scrubbing = window.get_scrubbing();
+            if !scrubbing {
+                window.set_position_text(format_time(position).into());
+            }
             window.set_duration_text(
                 duration
                     .map_or_else(|| "--:--".to_owned(), format_time)
                     .into(),
             );
 
-            // While the viewer is dragging, the bar shows where their pointer
-            // is. Writing the player's clock over it here would make the thumb
-            // fight the hand.
-            if !window.get_scrubbing() {
-                window.set_progress(fraction_of(position, duration));
-            }
+            // The bar decides what to show: while a hand is on it, or while
+            // the seek it asked for is still on its way, it holds the position
+            // the viewer picked. Handing it the clock regardless is what lets
+            // it see the seek land — withholding the clock until then would
+            // leave it waiting for a value this very check is meant to feed.
+            window.set_progress(fraction_of(position, duration));
             window.set_buffered(fraction_of(
                 status.buffered_until.unwrap_or(position),
                 duration,
@@ -4160,13 +4572,44 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
                 state_name(playback)
             };
             window.set_state(shown.into());
-            window.set_paused(playback == PlaybackState::Paused);
+            // mpv answers a pause only once its core is free; while the neural
+            // filters load it repeats the state the button was already showing.
+            // Until it moves, the button keeps what the viewer asked for, so it
+            // never claims to be playing something it is not.
+            let paused_now = playback == PlaybackState::Paused;
+            let shown_paused = match settings.pause_wanted.get() {
+                Some((wanted, was, asked)) => {
+                    let answered = paused_now == wanted;
+                    let moved = playback != was && !playback.is_waiting();
+                    let waited = asked.elapsed() > Duration::from_secs(20);
+                    if answered || moved || waited {
+                        settings.pause_wanted.set(None);
+                        paused_now
+                    } else {
+                        wanted
+                    }
+                }
+                None => paused_now,
+            };
+            window.set_paused(shown_paused);
             keep_up(&window, player, &status, &settings, &prefs);
+            // The sound and the picture are compared here rather than in the
+            // player: only the interface knows the delay the viewer set, which
+            // a correction has to sit on top of.
+            correct_sync(player, &status, &settings);
+            // A seek with the neural filters on pauses until the picture for
+            // the new place is there; this starts it again.
+            resume_after_seek(player, &bridge, &status, &settings);
             // The render loop reads this instead of querying mpv on every
             // frame; a quarter-second of staleness costs nothing here.
-            bridge.set_advancing(playback.is_active());
+            // A paused seek still needs frames asked for, or the picture for
+            // the new place is never produced and the pause never ends.
+            bridge.set_advancing(playback.is_active() || settings.seek_resume.get());
 
-            if window.get_screen() == "release" {
+            // Not while a seek is in flight: the position reported then is the
+            // one being left behind, and writing it down would move a saved
+            // place backwards.
+            if window.get_screen() == "release" && !scrubbing {
                 remember(&state, &client, &window, position, duration, &ticks);
             }
 
@@ -4182,25 +4625,6 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             }
 
             show_tracks(&window, player, &status, &settings, &known_tracks);
-
-            window.set_speed_label(format_speed(settings.speed.get()).into());
-            window.set_upscale(settings.upscale_mode.get() as i32);
-            let ru = window.get_lang() == "ru";
-            window.set_audio_delay_label(format_delay(settings.audio_delay.get(), ru).into());
-            window.set_subtitle_delay_label(format_delay(settings.subtitle_delay.get(), ru).into());
-            window.set_normalize(settings.normalize.get());
-            window.set_subtitle_scale(settings.subtitle_scale.get() as i32);
-            window.set_ass_override(settings.ass_override.get());
-            window.set_picture(settings.picture.get() as i32);
-            window.set_frame_rate(settings.frame_rate.get() as i32);
-            window.set_rife_model(settings.rife_model.get() as i32);
-            window.set_frames_available(settings.rife.is_some() || settings.on_mlrt());
-            window.set_neural_upscale(settings.on_mlrt() && settings.neural_upscale.get());
-            window.set_adaptive(settings.adaptive.get());
-            window.set_upscale_quality(settings.upscale_quality.get() as i32);
-            window.set_interpolation(settings.interpolation.get());
-            window.set_quality(settings.quality.get() as i32);
-            window.set_decoder(settings.decoder.get() as i32);
         },
     );
     // The window needs this for its whole life; dropping the timer would stop

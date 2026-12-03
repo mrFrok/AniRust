@@ -178,9 +178,13 @@ export component PlayerPage inherits Rectangle {
     /// What fetching it is doing; empty when nothing.
     in property <string> runtime-fetch;
     in property <bool> neural-upscale: false;
+    /// Which network doubles the picture: 0 Real-ESRGAN, 1 AnimeJaNai,
+    /// 2 automatic.
+    in property <int> upscale-network: 0;
     callback set-neural-engine(int);
     callback fetch-runtime(bool);
     callback toggle-neural-upscale();
+    callback set-upscale-network(int);
     /// Lowering the load by itself when frames drop.
     in property <bool> adaptive: true;
     callback toggle-adaptive();
@@ -578,6 +582,8 @@ export component PlayerPage inherits Rectangle {
                         width: root.width >= 660px ? 88px : 56px;
                         position: root.muted ? 0.0 : root.volume / 150;
                         buffered: 100 / 150;
+                        live-update: true;
+                        preview(fraction) => { root.set-volume(round(fraction * 150)); }
                         seek(fraction) => { root.set-volume(round(fraction * 150)); }
                     }
                 }
@@ -765,27 +771,6 @@ export component PlayerPage inherits Rectangle {
                                     }
                                 }
                             }
-
-                            // The network and Anime4K's heaviest set on top
-                            // of it: the sharpest picture, for a card with
-                            // room to spare.
-                            if root.neural-ready: SettingChip {
-                                label: Tr.quality-ultra;
-                                heavy: true;
-                                selected: root.sharpness == 3;
-                                clicked => {
-                                    if (!root.neural-upscale) { root.toggle-neural-upscale(); }
-                                    root.set-upscale(4);
-                                    root.set-upscale-quality(3);
-                                }
-                            }
-                        }
-
-                        if root.sharpness == 3: Text {
-                            text: Tr.sharpness-ultra-hint;
-                            color: #FFFFFF8C;
-                            font-size: Typography.body-small-size;
-                            wrap: word-wrap;
                         }
 
                         if root.sharpness == 2: Text {
@@ -801,6 +786,36 @@ export component PlayerPage inherits Rectangle {
                                 : Tr.neural-runtime-required;
                             selected: root.neural-upscale && root.engine-ready;
                             clicked => { root.toggle-neural-upscale(); }
+                        }
+
+                        // The networks are a trade, not a version: the fetched
+                        // one is lighter, the shipped one sharper and always
+                        // there. Only the fetched one exists on TensorRT, so
+                        // the choice is offered where both can run.
+                        if root.neural-upscale && root.engine-ready && root.engine-choices.length > 1: VerticalLayout {
+                            spacing: Spacing.small;
+
+                            Text {
+                                text: Tr.upscale-network;
+                                color: #FFFFFF;
+                                font-size: Typography.title-small-size;
+                                font-weight: Typography.title-small-weight-em;
+                            }
+
+                            HorizontalLayout {
+                                spacing: Spacing.small;
+                                alignment: start;
+
+                                for name[index] in [
+                                    Tr.upscale-network-esrgan,
+                                    Tr.upscale-network-anime,
+                                    Tr.upscale-network-auto,
+                                ]: SettingChip {
+                                    label: name;
+                                    selected: root.upscale-network == index;
+                                    clicked => { root.set-upscale-network(index); }
+                                }
+                            }
                         }
 
                         if root.frames-available: VerticalLayout {

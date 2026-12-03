@@ -19,6 +19,7 @@ import { Tr } from "../globals/tr.slint";
 import { Scheme, Accent } from "../globals/scheme.slint";
 import { Tint } from "../globals/tint.slint";
 import { QuietButton } from "../components/quiet-button.slint";
+import { Dropdown } from "../components/release-parts.slint";
 
 /// A heading over a group of rows, with a line of explanation when the group
 /// needs one.
@@ -160,8 +161,36 @@ export component SettingsPage inherits Rectangle {
     in property <int> ui-scale: 1;
     in property <int> appearance: 0;
     in property <int> accent: 0;
-    in property <bool> translucent: false;
+    in property <bool> glass-selected: false;
+    in property <bool> desktop-glass: false;
+    in property <bool> glass-blur-available: false;
+    in property <bool> compositor-blur: true;
     in property <bool> remember-player: true;
+    in property <bool> neural-upscale;
+    /// Which network doubles the picture: 0 Real-ESRGAN, 1 AnimeJaNai,
+    /// 2 automatic.
+    in property <int> upscale-network: 2;
+    in property <bool> adaptive;
+    in property <bool> interpolation;
+    in property <bool> force-4k;
+    in property <bool> normalize;
+    in property <bool> frames-available;
+    in property <bool> engine-ready;
+    in property <int> frame-rate;
+    in property <int> rife-model;
+    in property <int> neural-engine;
+    in property <[int]> engine-choices;
+    in property <int> recommended-engine;
+    in property <int> display-fps;
+    in property <int> subtitle-scale;
+    in property <int> decoder;
+    /// Anime4K: 0 off, then its modes; the quality of the network it runs.
+    in property <int> upscale;
+    in property <int> upscale-quality;
+    /// The colour preset's position.
+    in property <int> picture;
+    /// The player's own subtitle style over the file's.
+    in property <bool> ass-override;
     /// Drawn only when this build has a Discord application to post under.
     in property <bool> discord-available: false;
     in property <bool> discord-presence: false;
@@ -177,8 +206,23 @@ export component SettingsPage inherits Rectangle {
     callback select-ui-scale(int);
     callback select-appearance(int);
     callback select-accent(int);
-    callback set-translucent(bool);
+    callback set-compositor-blur(bool);
     callback set-remember-player(bool);
+    callback toggle-neural-upscale();
+    callback set-upscale-network(int);
+    callback toggle-adaptive();
+    callback toggle-interpolation();
+    callback toggle-force-4k();
+    callback toggle-normalize();
+    callback set-frame-rate(int);
+    callback set-rife-model(int);
+    callback set-neural-engine(int);
+    callback set-subtitle-scale(int);
+    callback set-decoder(int);
+    callback set-upscale(int);
+    callback set-upscale-quality(int);
+    callback set-picture(int);
+    callback toggle-ass-override();
     callback set-discord-presence(bool);
     callback test-machine();
     callback set-check-updates(bool);
@@ -188,6 +232,11 @@ export component SettingsPage inherits Rectangle {
     callback sign-in();
     callback sign-out();
     callback open-link(string);
+
+    private property <bool> has-engine-choice: root.engine-choices.length > 1;
+    private property <[string]> engine-labels: [
+        Tr.engine-vulkan, Tr.engine-tensorrt, Tr.engine-openvino, Tr.engine-migraphx,
+    ];
 
     background: MaterialPalette.background;
 
@@ -393,6 +442,286 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
+            SectionHeading {
+                text: Tr.player-section;
+            }
+
+            Group {
+                VerticalLayout {
+                    alignment: start;
+
+                    if root.has-engine-choice: ToggleRow {
+                        title: Tr.neural-upscale;
+                        detail: root.engine-ready
+                            ? Tr.neural-upscale-hint : Tr.neural-runtime-required;
+                        on: root.neural-upscale;
+                        flipped => { root.toggle-neural-upscale(); }
+                    }
+
+                    if root.has-engine-choice: RowSeparator {}
+
+                    if root.has-engine-choice: ChoiceRow {
+                        title: Tr.upscale-network;
+                        detail: Tr.upscale-network-hint;
+
+                        SegmentedButton {
+                            items: [
+                                { text: Tr.upscale-network-esrgan },
+                                { text: Tr.upscale-network-anime },
+                                { text: Tr.upscale-network-auto },
+                            ];
+                            property <int> wanted: root.upscale-network;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+
+                            index-changed(i) => { root.set-upscale-network(i); }
+                        }
+                    }
+
+                    if root.has-engine-choice && root.frames-available: RowSeparator {}
+
+                    if root.frames-available: ChoiceRow {
+                        title: Tr.smoothness;
+
+                        SegmentedButton {
+                            items: [
+                                { text: Tr.off },
+                                { text: "×2" },
+                                { text: "60" },
+                                { text: Tr.frame-rate-display },
+                            ];
+                            // Both display-based modes share a slot; choosing it
+                            // explicitly uses the full display rate.
+                            property <int> wanted: min(root.frame-rate, 3);
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+
+                            index-changed(i) => { root.set-frame-rate(i); }
+                        }
+                    }
+
+                    if root.frames-available && root.frame-rate > 0: RowSeparator {}
+
+                    if root.frames-available && root.frame-rate > 0: ChoiceRow {
+                        title: Tr.rife-network;
+
+                        SegmentedButton {
+                            items: [{ text: Tr.rife-fast }, { text: Tr.rife-quality }];
+                            property <int> wanted: root.rife-model;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+
+                            index-changed(i) => { root.set-rife-model(i); }
+                        }
+                    }
+
+                    if root.has-engine-choice: RowSeparator {}
+
+                    if root.has-engine-choice: ChoiceRow {
+                        title: Tr.neural-engine;
+                        detail: Tr.recommended-engine-hint
+                            + root.engine-labels[root.recommended-engine];
+
+                        FlexboxLayout {
+                            flex-wrap: wrap;
+                            alignment: start;
+                            spacing: Spacing.small;
+
+                            for id in root.engine-choices: HorizontalLayout {
+                                if id == root.neural-engine: FilledButton {
+                                    text: root.engine-labels[id];
+                                    clicked => { root.set-neural-engine(id); }
+                                }
+                                if id != root.neural-engine: OutlineButton {
+                                    text: root.engine-labels[id];
+                                    clicked => { root.set-neural-engine(id); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.has-engine-choice || root.frames-available: RowSeparator {}
+
+                    // Anime4K is this client's sharpening for any GPU. Seven
+                    // modes as buttons wrapped into three rows, which cost the
+                    // card its calm; a dropdown states the choice in one line.
+                    // The hint goes under the row rather than beside the title:
+                    // beside it, its length pushed the dropdown onto a line of
+                    // its own.
+                    VerticalLayout {
+                        padding-left: Spacing.base;
+                        padding-right: Spacing.base;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 6px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: Spacing.base;
+
+                            Text {
+                                text: "Anime4K";
+                                color: MaterialPalette.on-surface;
+                                font-size: Typography.body-large-size;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            Dropdown {
+                                width: 180px;
+                                label: Tr.upscale-mode;
+                                model: [
+                                    { label: Tr.off },
+                                    { label: "A" },
+                                    { label: "B" },
+                                    { label: "C" },
+                                    { label: "A+A" },
+                                    { label: "B+B" },
+                                    { label: "C+A" },
+                                ];
+                                current: root.upscale;
+                                selected(i) => { root.set-upscale(i); }
+                            }
+                        }
+
+                        Text {
+                            text: Tr.upscale-mode-hint(root.upscale);
+                            color: MaterialPalette.on-surface-variant;
+                            font-size: Typography.body-small-size;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.upscale != 0: RowSeparator {}
+
+                    // Quality means nothing with the shaders off, so it is not
+                    // offered until a mode is.
+                    if root.upscale != 0: ChoiceRow {
+                        title: Tr.upscale-quality;
+
+                        SegmentedButton {
+                            items: [
+                                { text: Tr.quality-fast },
+                                { text: Tr.quality-high },
+                                { text: Tr.quality-max },
+                                { text: Tr.quality-ultra },
+                            ];
+                            property <int> wanted: root.upscale-quality;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+
+                            index-changed(i) => { root.set-upscale-quality(i); }
+                        }
+                    }
+
+                    RowSeparator {}
+
+                    ChoiceRow {
+                        title: Tr.picture;
+
+                        SegmentedButton {
+                            items: [
+                                { text: Tr.picture-natural },
+                                { text: Tr.picture-brighter },
+                                { text: Tr.picture-vivid },
+                                { text: Tr.picture-soft },
+                                { text: Tr.picture-dark-room },
+                            ];
+                            property <int> wanted: root.picture;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+
+                            index-changed(i) => { root.set-picture(i); }
+                        }
+                    }
+
+                    RowSeparator {}
+
+                    ToggleRow {
+                        title: Tr.interpolation;
+                        detail: Tr.interpolation-hint;
+                        on: root.interpolation;
+                        flipped => { root.toggle-interpolation(); }
+                    }
+
+                    RowSeparator {}
+
+                    ToggleRow {
+                        title: Tr.force-4k;
+                        detail: Tr.force-4k-hint;
+                        on: root.force-4k;
+                        flipped => { root.toggle-force-4k(); }
+                    }
+
+                    RowSeparator {}
+
+                    ToggleRow {
+                        title: Tr.adaptive;
+                        detail: Tr.adaptive-hint;
+                        on: root.adaptive;
+                        flipped => { root.toggle-adaptive(); }
+                    }
+
+                    RowSeparator {}
+
+                    ChoiceRow {
+                        title: Tr.subtitle-size-label;
+
+                        SegmentedButton {
+                            items: [
+                                { text: "75%" },
+                                { text: "100%" },
+                                { text: "125%" },
+                                { text: "150%" },
+                                { text: "200%" },
+                            ];
+                            property <int> wanted: root.subtitle-scale;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+
+                            index-changed(i) => { root.set-subtitle-scale(i); }
+                        }
+                    }
+
+                    RowSeparator {}
+
+                    ToggleRow {
+                        title: Tr.ass-override;
+                        detail: Tr.ass-override-hint;
+                        on: root.ass-override;
+                        flipped => { root.toggle-ass-override(); }
+                    }
+
+                    RowSeparator {}
+
+                    ToggleRow {
+                        title: Tr.normalize;
+                        detail: Tr.normalize-hint;
+                        on: root.normalize;
+                        flipped => { root.toggle-normalize(); }
+                    }
+
+                    RowSeparator {}
+
+                    ChoiceRow {
+                        title: Tr.decoder;
+
+                        SegmentedButton {
+                            items: [
+                                { text: Tr.decoder-auto },
+                                { text: Tr.decoder-hw },
+                                { text: Tr.decoder-sw },
+                            ];
+                            property <int> wanted: root.decoder;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+
+                            index-changed(i) => { root.set-decoder(i); }
+                        }
+                    }
+                }
+            }
+
             // ---- how it looks ------------------------------------------
             SectionHeading {
                 text: Tr.appearance;
@@ -426,20 +755,46 @@ export component SettingsPage inherits Rectangle {
                     ChoiceRow {
                         title: Tr.appearance;
 
-                        SegmentedButton {
-                            items: [
-                                { text: Tr.appearance-system },
-                                { text: Tr.appearance-light },
-                                { text: Tr.appearance-dark },
-                                { text: Tr.appearance-amoled },
+                        Dropdown {
+                            // Five translated labels no longer fit in a row at compact widths.
+                            width: 180px;
+                            label: Tr.appearance;
+                            model: [
+                                { label: Tr.appearance-system },
+                                { label: Tr.appearance-light },
+                                { label: Tr.appearance-dark },
+                                { label: Tr.appearance-amoled },
+                                { label: Tr.appearance-transparent },
                             ];
-
-                            property <int> wanted: root.appearance;
-                            init => { self.current-index = root.appearance; }
-                            changed wanted => { self.current-index = self.wanted; }
-
-                            index-changed(i) => { root.select-appearance(i); }
+                            current: root.appearance;
+                            selected(i) => { root.select-appearance(i); }
                         }
+                    }
+
+                    if root.glass-selected && root.glass-blur-available: RowSeparator {}
+
+                    if root.glass-selected && root.glass-blur-available: ChoiceRow {
+                        title: Tr.window-blur;
+                        detail: Tr.window-blur-why;
+
+                        SegmentedButton {
+                            items: [{ text: Tr.window-blur-system }, { text: Tr.window-blur-off }];
+                            property <int> wanted: root.compositor-blur ? 0 : 1;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+                            index-changed(i) => { root.set-compositor-blur(i == 0); }
+                        }
+                    }
+
+                    if root.glass-selected && !root.glass-blur-available: RowSeparator {}
+
+                    // Where the compositor cannot blur, the theme is still
+                    // see-through — it is just sharp, and the note says who
+                    // owns the blur rather than pretending the app can do it.
+                    if root.glass-selected && !root.glass-blur-available: ChoiceRow {
+                        title: Tr.window-blur;
+                        detail: root.desktop-glass ? Tr.window-blur-desktop
+                            : Tr.appearance-glass-fallback;
                     }
 
                     RowSeparator {}
@@ -503,14 +858,6 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
-                    RowSeparator {}
-
-                    ToggleRow {
-                        title: Tr.translucent-window;
-                        detail: Tr.translucent-why;
-                        on: root.translucent;
-                        flipped(on) => { root.set-translucent(on); }
-                    }
                 }
             }
 

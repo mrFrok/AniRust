@@ -49,10 +49,20 @@ fn cpu_parallelism() -> usize {
 
 /// GPU streams each allocate inference resources; they are not CPU threads.
 /// Use a backend-specific ceiling and let the caller retry at lower concurrency.
+///
+/// TensorRT takes four. Before the plugin kept TensorRT-RTX's runtime cache,
+/// every extra execution context compiled its kernels again and one stream was
+/// fastest; with the cache built by `packaging/mlrt/patch-runtime-cache.py` a
+/// context costs about 0.1 s, and four streams are the fastest configuration:
+/// measured on an RTX 4070 Ti SUPER, 10 s 720p at ×2, one stream took 5.1 s,
+/// two 4.3 s and four 3.4 s. At 1080p RIFE makes 57 frames a second on one
+/// stream against 89 on four. Eight adds nothing and four times the memory of
+/// a single context. A card that cannot hold four fails, and the retry above
+/// comes back with fewer concurrent frames.
 #[must_use]
 pub fn offline_streams(backend: Backend) -> usize {
     let ceiling = match backend {
-        Backend::TensorRt => 6,
+        Backend::TensorRt => 4,
         Backend::OpenVino => 4,
         Backend::MigraphX => 2,
     };
@@ -97,8 +107,9 @@ impl Encoder {
 /// Where a job has got to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Progress {
-    /// Loading the networks — building a TensorRT engine, the first time for
-    /// a size, takes minutes.
+    /// Loading the networks — building a TensorRT engine and the kernels the
+    /// first execution context compiles, the first time for a size, takes a
+    /// few seconds; both are cached afterwards.
     Starting,
     /// This fraction of the episode is done.
     Working(f32),
@@ -250,7 +261,8 @@ pub fn picture(
 
     // Keep frames in flight even when RIFE can pass an original frame through
     // without using a GPU stream. mpv multiplies this count by the buffer
-    // factor, so cap the request count instead of growing the queue on big CPUs.
+    // factor — 4 × 16 = 64 decoded frames at the ceiling — so cap the request
+    // count instead of growing the queue on big CPUs.
     let concurrent_frames = offline_frame_requests(cpu_parallelism(), stream_limit);
     let filter = format!(
         "vapoursynth=file={}:buffered-frames=4:concurrent-frames={concurrent_frames}",
@@ -387,6 +399,16 @@ mod tests {
                 format!("crf={crf},preset=veryfast")
             );
         }
+    }
+
+    #[test]
+    fn tensorrt_offline_jobs_use_four_streams() {
+        // Extra execution contexts are cheap once the plugin keeps TensorRT's
+        // runtime cache; four is the measured optimum.
+        assert_eq!(
+            offline_streams(Backend::TensorRt),
+            cpu_parallelism().min(4).max(1)
+        );
     }
 
     #[test]

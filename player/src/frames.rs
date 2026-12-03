@@ -163,6 +163,44 @@ pub enum Upscaler<'a> {
     Balanced(&'a Path),
 }
 
+/// Which of the upscaling networks is wanted.
+///
+/// They are different trades rather than versions: Real-ESRGAN ships with the
+/// program, runs on any of the inference backends, and is the sharper of the
+/// two on line art; the AnimeJaNai network is fetched on first use, needs
+/// TensorRT and is the lighter one. Automatic measures both on this machine
+/// once and keeps Real-ESRGAN only where it keeps up; otherwise it uses the
+/// light one. Real-ESRGAN remains the fallback wherever the fetched network
+/// cannot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpscaleNetwork {
+    /// Real-ESRGAN AnimeVideo, shipped with the program.
+    Esrgan,
+    /// The AnimeJaNai network, where TensorRT and the download are there.
+    Anime,
+    /// Measured on this machine: Real-ESRGAN where it keeps up, else Anime.
+    #[default]
+    Auto,
+}
+
+impl UpscaleNetwork {
+    pub const ALL: [Self; 3] = [Self::Esrgan, Self::Anime, Self::Auto];
+
+    #[must_use]
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Esrgan => 0,
+            Self::Anime => 1,
+            Self::Auto => 2,
+        }
+    }
+
+    #[must_use]
+    pub fn at(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or_default()
+    }
+}
+
 impl Upscaler<'_> {
     /// The tallest source it doubles while an episode plays.
     #[must_use]
@@ -204,6 +242,8 @@ pub struct Enhancement {
     /// The tallest source the network doubles; 0 takes the model's own.
     /// A card too small for 1080p doubling passes 720 here.
     pub upscale_max_height: u32,
+    /// Which network does the doubling — see [`UpscaleNetwork`].
+    pub network: UpscaleNetwork,
 }
 
 impl Enhancement {
@@ -546,6 +586,11 @@ impl Mlrt {
     builder_env[path_var] = os.pathsep.join(libs + [builder_env.get(path_var, "")])
     backend = vsmlrt.Backend.TRT_RTX(
         fp16=False,  # the weight conversion is done ahead of time; see prepare-models.py
+        # Four streams: the filter keeps four frames in flight, and with the
+        # plugin's runtime cache (packaging/mlrt/patch-runtime-cache.py) an
+        # extra context costs about 0.1 s once, not the seconds it spent
+        # compiling kernels. Measured 720p: 144 fps on one stream, 222 on two,
+        # 241 on four; 1080p: 57, 82, 89.
         num_streams={streams},
         engine_folder={engines},
         custom_env=builder_env,
@@ -623,9 +668,12 @@ fn copy_selected_models<'a>(
     for model in models {
         let from = shipped.join("models").join(model);
         let to = models_cache().join(model);
-        let same = std::fs::metadata(&to)
-            .and_then(|to| std::fs::metadata(&from).map(|from| from.len() == to.len()))
-            .unwrap_or(false);
+        // Bytes, not just the size: a model replaced by a different one of
+        // the same length would otherwise keep the cache copy and the engine
+        // built from it. The files are a few megabytes and this runs when the
+        // filters are applied, not per frame.
+        let same =
+            std::fs::read(&to).is_ok_and(|to| std::fs::read(&from).is_ok_and(|from| from == to));
         if !same {
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -636,8 +684,10 @@ fn copy_selected_models<'a>(
     Ok(())
 }
 
-/// Where compiled TensorRT engines are kept: building one takes ten seconds
-/// or so the first time a resolution is seen, and the cache makes it once.
+/// Where compiled TensorRT engines are kept: building one takes a second or
+/// two the first time a resolution is seen, and the cache makes it once. The
+/// kernels TensorRT-RTX compiles at the first execution context are cached
+/// beside it by the plugin (see packaging/mlrt/patch-runtime-cache.py).
 #[must_use]
 pub fn engines_dir() -> PathBuf {
     work_dir().join("engines")
@@ -660,13 +710,21 @@ pub fn script(
     display_fps: Option<f64>,
     error_file: &Path,
 ) -> String {
-    let light = match networks {
-        Networks::Mlrt(mlrt) if mlrt.backend == Backend::TensorRt => light_upscale::installed(),
+    let light = match (networks, enhancement.network) {
+        // Asked for the shipped network: the fetched one is not a substitute.
+        (_, UpscaleNetwork::Esrgan) => None,
+        (Networks::Mlrt(mlrt), _) if mlrt.backend == Backend::TensorRt => {
+            light_upscale::installed()
+        }
         _ => None,
     };
-    let upscaler = light
-        .as_deref()
-        .map_or(Upscaler::RealEsrgan, Upscaler::Light);
+    let upscaler = match (enhancement.network, light.as_deref()) {
+        (UpscaleNetwork::Anime | UpscaleNetwork::Auto, Some(network)) => Upscaler::Light(network),
+        // Real-ESRGAN asked for, or the fetched network is not there: the
+        // shipped one. Automatic reaches this arm until the GUI has measured
+        // the machine and resolved it to one of the two.
+        _ => Upscaler::RealEsrgan,
+    };
     let limit = if enhancement.upscale_max_height == 0 {
         upscaler.live_max_height()
     } else {
@@ -782,16 +840,12 @@ pub(crate) fn script_with_options(
         // it: on a card that doubles only up to 720p, a 1080p episode would
         // otherwise make the round trip for nothing.
         let mut work = String::new();
-        work.push_str(
-            r#"    if max_height and not upscale and clip.height > max_height:
-        width = round(clip.width * max_height / clip.height / 2) * 2
-        clip = core.resize.Bilinear(clip, width=width, height=max_height, format=vs.RGBS, matrix_in_s=matrix)
-    else:
-        clip = core.resize.Bilinear(clip, format=vs.RGBS, matrix_in_s=matrix)
-"#,
-        );
-
-        if let (Some(generation), Some(networks)) = (enhancement.frames, networks) {
+        // The scene changes RIFE must not interpolate across are marked on the
+        // picture as decoded, before the float conversion. The marking copies
+        // every frame to hang a property on it, and a frame in the source's own
+        // format is a fraction of the size of the same frame in 32-bit RGB; the
+        // resize that follows carries the property along.
+        if let (Some(generation), Some(_)) = (enhancement.frames, networks) {
             let target = match (generation.rate, display_fps) {
             (TargetRate::Double, _) => "source * 2".to_owned(),
             (TargetRate::Sixty, _) => "Fraction(60)".to_owned(),
@@ -814,6 +868,19 @@ pub(crate) fn script_with_options(
             work.push_str(&format!(
                 "    target = {target}\n    if target > source * Fraction(11, 10):\n        clip = mark_scene_changes(clip)\n"
             ));
+        }
+
+        work.push_str(
+            r#"    if max_height and not upscale and clip.height > max_height:
+        width = round(clip.width * max_height / clip.height / 2) * 2
+        clip = core.resize.Bilinear(clip, width=width, height=max_height, format=vs.RGBS, matrix_in_s=matrix)
+    else:
+        clip = core.resize.Bilinear(clip, format=vs.RGBS, matrix_in_s=matrix)
+"#,
+        );
+
+        if let (Some(generation), Some(networks)) = (enhancement.frames, networks) {
+            work.push_str("    if target > source * Fraction(11, 10):\n");
             match networks {
             Networks::Vulkan(install) => work.push_str(&format!(
                 r#"        clip = core.rife.RIFE(clip, model_path={model}, fps_num=target.numerator, fps_den=target.denominator, sc=True)
@@ -860,7 +927,13 @@ pub(crate) fn script_with_options(
         }
 
         if target_height.is_some() {
-            work.push_str("    clip = core.resize.Spline36(clip, width=target_width, height=target_height, format=original, matrix_s=matrix)\n");
+            // The network has usually already reached the target size — a
+            // doubled 1080p is 2160p — and resampling 2160p to 2160p is a full
+            // pass over every frame for nothing. Only the format conversion is
+            // owed then.
+            work.push_str(
+                "    if clip.width == target_width and clip.height == target_height:\n        clip = core.resize.Bilinear(clip, format=original, matrix_s=matrix)\n    else:\n        clip = core.resize.Spline36(clip, width=target_width, height=target_height, format=original, matrix_s=matrix)\n",
+            );
         } else {
             work.push_str(
                 "    clip = core.resize.Bilinear(clip, format=original, matrix_s=matrix)\n",
@@ -920,11 +993,22 @@ def on_windows_path(dirs):
 
 def mark_scene_changes(clip):
     """Keep the original across cuts and held drawings, on both RIFE backends."""
-    small = core.resize.Bilinear(clip, width=max(clip.width // 4, 16), height=max(clip.height // 4, 9))
+    matrix = "709" if clip.height >= 600 else "170m"
+    # Measure the picture in RGB at a quarter size, where a cut or a held
+    # drawing shows. Converting here, while the picture is still a picture,
+    # keeps the measurement in full range: converting the *difference* as if
+    # it were limited-range YUV reads its zeros as below black and flags
+    # almost every frame.
+    small = core.resize.Bilinear(
+        clip,
+        width=max(clip.width // 4, 16),
+        height=max(clip.height // 4, 9),
+        format=vs.RGBS,
+        matrix_in_s=matrix,
+    )
     diff = core.std.Expr([small, small[1:] + small[-1]], "x y - abs")
-    # Measure regional changes too: a title can cut while its background
-    # stays the same. Take the difference in RGB before reducing to gray
-    # so changes in colour alone also count.
+    # Take the difference in RGB before reducing to gray, so changes in
+    # colour alone also count.
     regions = core.resize.Bilinear(diff, width=16, height=9, format=vs.GRAYS, matrix_s="709")
     stats = core.std.PlaneStats(regions)
 
@@ -934,9 +1018,13 @@ def mark_scene_changes(clip):
         peak = f[1].props["PlaneStatsMax"]
         out.props["_SceneChangeNext"] = int(
             out.props.get("_SceneChangeNext", False)
-            or (average < 0.001 and peak < 0.01)
+            # A cut: far more change than motion. The peak alone is not used:
+            # one moving edge lifts it on almost every frame, which used to
+            # bypass RIFE for most of an episode.
             or average > 0.12
-            or peak > 0.18
+            # A held drawing: practically the same picture, where passing the
+            # original through is what RIFE would make anyway.
+            or (average < 0.0001 and peak < 0.001)
         )
         return out
 
@@ -1208,7 +1296,16 @@ mod tests {
         assert!(script.contains("display_fps"));
         assert!(script.contains("max_height = 720"));
         assert!(script.contains("core.std.LoadPlugin(\"/opt/rife/librife.so\")"));
-        assert!(script.contains("clip = mark_scene_changes(clip)\n        clip = core.rife.RIFE"));
+        // Marked on the decoded picture, converted after, interpolated last:
+        // the copy that hangs the property is on the smaller frame.
+        let marked = script
+            .find("clip = mark_scene_changes(clip)")
+            .expect("marking");
+        let converted = script
+            .find("if max_height and not upscale and clip.height > max_height:")
+            .expect("the float conversion");
+        let rife = script.find("core.rife.RIFE").expect("frame generation");
+        assert!(marked < converted && converted < rife);
         let told = super::script(
             Networks::Vulkan(&install),
             enhancement,
@@ -1236,9 +1333,14 @@ mod tests {
         assert!(script.contains("RIFEModel.v4_25_lite"));
         assert!(script.contains("align = 128"));
         assert!(script.contains("video_player=True"));
-        assert!(
-            script.contains("clip = mark_scene_changes(clip)\n        multi = target / source")
-        );
+        let marked = script
+            .find("clip = mark_scene_changes(clip)")
+            .expect("marking");
+        let converted = script
+            .find("if max_height and not upscale and clip.height > max_height:")
+            .expect("the float conversion");
+        let rife = script.find("vsmlrt.RIFE(").expect("frame generation");
+        assert!(marked < converted && converted < rife);
         assert!(!script.contains("RealESRGAN("));
     }
 
@@ -1261,6 +1363,51 @@ mod tests {
         // Only sources it can double in time, which then keep their size.
         assert!(script.contains("upscale = True and clip.height <= 720"));
         assert!(script.contains("if max_height and not upscale and clip.height > max_height:"));
+    }
+
+    /// The script is generated Python, and a syntax error in it leaves the
+    /// player with no filters at all — the failure mpv reports is a Python
+    /// traceback, hours into a job if nothing checks earlier. Compiled here
+    /// with whatever python3 the machine has; skipped where there is none.
+    #[test]
+    fn the_generated_script_is_valid_python() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let trt = tensorrt();
+        let mut enhancement = generation(TargetRate::Sixty, RifeModel::Quality);
+        enhancement.upscale = true;
+        let rate = Path::new("/tmp/rate.txt");
+        let script = script_with_options(
+            Some(Networks::Mlrt(&trt)),
+            enhancement,
+            Some(144.0),
+            Path::new("/tmp/err.txt"),
+            Upscaler::Light(Path::new("/tmp/span.onnx")),
+            1080,
+            Some(OfflineScript {
+                streams: 8,
+                target_height: Some(2160),
+                rate_file: rate,
+            }),
+        );
+        let path = std::env::temp_dir().join(format!("anirust-script-{}.py", std::process::id()));
+        std::fs::write(&path, script).unwrap();
+        let compiled = std::process::Command::new("python3")
+            .args(["-m", "py_compile"])
+            .arg(&path)
+            .output()
+            .expect("python3 runs");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
     }
 
     #[test]
@@ -1344,6 +1491,43 @@ mod tests {
             assert!(script.contains(marker));
             assert!(script.contains("vsmlrt.models_path"));
         }
+    }
+
+    #[test]
+    fn the_scene_marker_measures_full_range_and_cuts_by_the_average() {
+        let trt = tensorrt();
+        let script = script(
+            Networks::Mlrt(&trt),
+            generation(TargetRate::Sixty, RifeModel::Quality),
+            None,
+            Path::new("/tmp/err.txt"),
+        );
+        // The difference is measured in RGBS, where zero really is zero; the
+        // old YUV-to-gray conversion made almost every frame look like a cut.
+        assert!(script.contains("format=vs.RGBS,\n        matrix_in_s=matrix"));
+        assert!(script.contains("or average > 0.12"));
+        assert!(script.contains("or (average < 0.0001 and peak < 0.001)"));
+        assert!(!script.contains("or peak > 0.18"));
+    }
+
+    #[test]
+    fn tensorrt_live_scripts_use_four_streams() {
+        let trt = tensorrt();
+        let script = script(
+            Networks::Mlrt(&trt),
+            generation(TargetRate::Sixty, RifeModel::Fast),
+            None,
+            Path::new("/tmp/err.txt"),
+        );
+        assert!(script.contains("num_streams=4,"));
+    }
+
+    #[test]
+    fn automatic_upscaling_is_the_default() {
+        assert_eq!(UpscaleNetwork::default(), UpscaleNetwork::Auto);
+        assert_eq!(UpscaleNetwork::at(2), UpscaleNetwork::Auto);
+        // An out-of-range saved position falls back to the same default.
+        assert_eq!(UpscaleNetwork::at(99), UpscaleNetwork::Auto);
     }
 
     #[test]

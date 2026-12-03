@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anirust_player::enhance::{self, Encoder, Profile, Progress};
-use anirust_player::frames::{Upscaler, light_upscale};
+use anirust_player::frames::{UpscaleNetwork, Upscaler, light_upscale};
 use anirust_player::{
     Backend, Enhancement, FrameGeneration, Mlrt, Networks, RifeInstall, TargetRate,
 };
@@ -74,6 +74,8 @@ pub struct Choice {
     pub rate: usize,
     /// The screen's rate in millihertz, for 4; 0 when not known.
     pub display_millihz: u32,
+    /// Which network doubles the picture.
+    pub network: UpscaleNetwork,
 }
 
 /// What this machine can do at all: the neural upscale, frame generation.
@@ -145,13 +147,19 @@ fn run_to(
         choice.resolution,
         choice.profile,
         mlrt.as_ref().map(|mlrt| mlrt.backend),
+        choice.network,
     ) {
-        (Resolution::Original, _, _) | (_, _, None) => &["off"],
-        (_, Profile::Standard, Some(Backend::TensorRt)) => &["light", "balanced", "esrgan", "off"],
-        (_, Profile::High | Profile::Maximum, Some(Backend::TensorRt)) => {
+        (Resolution::Original, _, _, _) | (_, _, None, _) => &["off"],
+        // Asked for the shipped network: the fetched one is not tried first,
+        // and a source it cannot double is simply resized.
+        (_, _, Some(_), UpscaleNetwork::Esrgan) => &["esrgan", "off"],
+        (_, Profile::Standard, Some(Backend::TensorRt), _) => {
+            &["light", "balanced", "esrgan", "off"]
+        }
+        (_, Profile::High | Profile::Maximum, Some(Backend::TensorRt), _) => {
             &["balanced", "esrgan", "light", "off"]
         }
-        (_, _, Some(_)) => &["esrgan", "off"],
+        (_, _, Some(_), _) => &["esrgan", "off"],
     };
     let cpus = std::thread::available_parallelism().map_or(1, |count| count.get());
     let streams = mlrt.map_or(1, |mlrt| enhance::offline_streams(mlrt.backend));
@@ -343,6 +351,9 @@ pub fn child_main(args: &[String]) {
             .unwrap_or(Profile::High),
         rate: rate.parse().unwrap_or(0),
         display_millihz: rest.first().and_then(|hz| hz.parse().ok()).unwrap_or(0),
+        // The parent already chose the network; the model argument below says
+        // which one this attempt runs.
+        network: UpscaleNetwork::Esrgan,
     };
     let engine = engine.parse().unwrap_or(0);
     let Some(model) = rest.get(2) else {

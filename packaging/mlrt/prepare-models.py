@@ -14,6 +14,10 @@ would otherwise convert it on the user's machine, which takes the `onnx`
 Python package there; done once at build time, the player needs nothing but
 VapourSynth.
 
+Two of vsmlrt's own habits are corrected here as well: it trusts any engine
+file over a kilobyte, which a build killed halfway also is, and it lets two
+processes build the same engine over each other. See `patch_engine_cache`.
+
 Needs Python with `onnx` and `onnxconverter-common`, and `7z`.
 
     packaging/mlrt/prepare-models.py target/mlrt
@@ -76,6 +80,196 @@ def patch_vsmlrt(path: pathlib.Path) -> None:
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def replace_once(text: str, old: str, new: str, what: str) -> str:
+    """Replace an anchor once, or stop: a moved anchor is a silent bug."""
+    count = text.count(old)
+    if count != 1:
+        raise SystemExit(f"vsmlrt.py: expected one {what}, found {count}")
+    return text.replace(old, new)
+
+
+def patch_engine_cache(path: pathlib.Path) -> None:
+    """Makes an engine appear whole or not at all, and builds it only once.
+
+    vsmlrt decides an engine is usable when the file is readable and over a
+    kilobyte. A build the user cut short -- closing the player while the
+    first frame of a new size is compiling, a crash, a power cut -- leaves
+    exactly such a file, and every later run trusts it: the plugin then
+    fails with "invalid engine: malformed engine", and deleting the cache by
+    hand is the only way out. Two processes (playback and an offline job, or
+    two players) can also compile the same size at once and write over each
+    other.
+
+    A TensorRT-RTX engine is a "vtrt" container whose header states its own
+    size, so a short file is detectable without loading it. Builds go to a
+    file of this process's own, under an exclusive lock, and are renamed into
+    place when the builder has exited and the file checks out.
+    """
+    text = path.read_text(encoding="utf-8")
+
+    text = replace_once(
+        text,
+        "def get_engine_path(\n",
+        '''def engine_ok(path: str) -> bool:
+    """Whether a file is a whole TensorRT-RTX engine.
+
+    A version 2 container starts with "vtrt" and says its own size at offset
+    16; a file shorter than that was cut short. Older containers are taken
+    on their magic alone.
+    """
+    try:
+        size = os.path.getsize(path)
+        if size < 1024:
+            return False
+        with open(path, "rb") as file:
+            header = file.read(24)
+        if len(header) < 24 or header[:4] != b"vtrt":
+            return False
+        if int.from_bytes(header[8:12], "little") == 2:
+            return int.from_bytes(header[16:24], "little") == size
+        return True
+    except OSError:
+        return False
+
+
+def get_engine_path(
+''',
+        "definition of get_engine_path",
+    )
+
+    text = replace_once(
+        text,
+        '''        is_rtx=True,
+        trt_version=trt_version,
+        device_name=device_name,
+    )
+
+    if os.access(engine_path, mode=os.R_OK) and os.path.getsize(engine_path) >= 1024:
+        return engine_path
+
+    # do not consider alternative path when the engine_folder is given
+    if engine_folder is None:
+        alter_engine_path = os.path.join(
+            tempfile.gettempdir(),
+            os.path.splitdrive(engine_path)[1][1:]
+        )
+
+        if os.access(alter_engine_path, mode=os.R_OK) and os.path.getsize(alter_engine_path) >= 1024:
+            return alter_engine_path
+
+    try:
+''',
+        '''        is_rtx=True,
+        trt_version=trt_version,
+        device_name=device_name,
+    )
+
+    # AniRust: one builder per engine, into a file of its own, renamed into
+    # place when it is whole. See patch_engine_cache in prepare-models.py.
+    try:
+        build_lock = open(f"{engine_path}.build-lock", "w")
+    except OSError:
+        build_lock = None
+
+    if build_lock is not None:
+        try:
+            import fcntl
+            fcntl.flock(build_lock, fcntl.LOCK_EX)
+        except ImportError:
+            try:
+                import msvcrt
+                msvcrt.locking(build_lock.fileno(), msvcrt.LK_LOCK, 1)
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    # Another process may have finished it while this one waited.
+    if engine_ok(engine_path):
+        if build_lock is not None:
+            build_lock.close()
+        return engine_path
+
+    # A build killed before its rename leaves its own file behind. No other
+    # builder can be running for this engine while the lock is held.
+    import glob
+    for stale in glob.glob(glob.escape(engine_path) + ".tmp*"):
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
+
+    # do not consider alternative path when the engine_folder is given
+    if engine_folder is None:
+        alter_engine_path = os.path.join(
+            tempfile.gettempdir(),
+            os.path.splitdrive(engine_path)[1][1:]
+        )
+
+        if engine_ok(alter_engine_path):
+            if build_lock is not None:
+                build_lock.close()
+            return alter_engine_path
+
+    try:
+''',
+        "engine reuse check in tensorrt_rtx",
+    )
+
+    text = replace_once(
+        text,
+        '''    args = [
+        tensorrt_rtx_path,
+''',
+        '''    tmp_engine_path = f"{engine_path}.tmp{os.getpid()}"
+    args = [
+        tensorrt_rtx_path,
+''',
+        "argument list of tensorrt_rtx",
+    )
+
+    text = replace_once(
+        text,
+        '''        f"--saveEngine={engine_path}",
+        "--useGpu",
+''',
+        '''        f"--saveEngine={tmp_engine_path}",
+        "--useGpu",
+''',
+        "--saveEngine of tensorrt_rtx",
+    )
+
+    text = replace_once(
+        text,
+        '''    env = {"CUDA_MODULE_LOADING": "LAZY"}
+    env.update(**custom_env)
+    subprocess.run(args, env=env, check=True, stdout=sys.stderr)
+
+    return engine_path
+''',
+        '''    env = {"CUDA_MODULE_LOADING": "LAZY"}
+    env.update(**custom_env)
+    try:
+        subprocess.run(args, env=env, check=True, stdout=sys.stderr)
+        if not engine_ok(tmp_engine_path):
+            raise RuntimeError(f"tensorrt_rtx wrote no whole engine to {tmp_engine_path}")
+        os.replace(tmp_engine_path, engine_path)
+    finally:
+        try:
+            os.remove(tmp_engine_path)
+        except FileNotFoundError:
+            pass
+        if build_lock is not None:
+            build_lock.close()
+
+    return engine_path
+''',
+        "build call of tensorrt_rtx",
+    )
+
+    path.write_text(text, encoding="utf-8")
+
+
 def split_rife_warp(model) -> None:
     """Warp the two frames separately in RIFE's first GridSample.
 
@@ -132,6 +326,7 @@ def main() -> None:
         out / "vsmlrt.py",
     )
     patch_vsmlrt(out / "vsmlrt.py")
+    patch_engine_cache(out / "vsmlrt.py")
     for name, url in LICENSES.items():
         fetch(url, out / name)
 

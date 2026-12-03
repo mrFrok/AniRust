@@ -35,6 +35,7 @@ pub enum Appearance {
     /// Dark, with the surfaces at true black — the pixels an OLED panel
     /// switches off rather than lights dimly.
     Amoled,
+    Transparent,
 }
 
 impl Appearance {
@@ -43,7 +44,13 @@ impl Appearance {
     /// The interface hands back a position in this list rather than a name:
     /// the control it is chosen with is a row of segments, and a segment knows
     /// its index and nothing else.
-    pub const ALL: [Self; 4] = [Self::System, Self::Light, Self::Dark, Self::Amoled];
+    pub const ALL: [Self; 5] = [
+        Self::System,
+        Self::Light,
+        Self::Dark,
+        Self::Amoled,
+        Self::Transparent,
+    ];
 
     /// Where this one sits in that row.
     #[must_use]
@@ -151,8 +158,10 @@ pub struct Preferences {
     pub language: Language,
     pub appearance: Appearance,
     pub accent: Accent,
-    /// The window's surfaces see-through.
+    /// Kept for older files; appearance now owns the glass effect.
     pub translucent: bool,
+    /// Ask the compositor to blur behind the glass when it exposes that control.
+    pub compositor_blur: bool,
     /// Asking GitHub for a newer release on start and once a day.
     pub check_updates: bool,
     /// Telling Discord what is playing. Off, nothing is sent at all.
@@ -181,6 +190,7 @@ impl Default for Preferences {
             appearance: Appearance::default(),
             accent: Accent::default(),
             translucent: false,
+            compositor_blur: true,
             check_updates: true,
             // A media client that hides what it is playing is the surprising
             // choice; it is a switch because watching anime is not something
@@ -252,6 +262,10 @@ pub struct PlayerPreferences {
     pub engine: usize,
     /// Real-ESRGAN doubling the picture first.
     pub neural_upscale: bool,
+    /// Which network doubles the picture: 0 Real-ESRGAN, 1 AnimeJaNai,
+    /// 2 automatic — measured once on this machine, Real-ESRGAN where it
+    /// keeps up and AnimeJaNai otherwise.
+    pub upscale_network: usize,
 }
 
 impl Default for PlayerPreferences {
@@ -275,6 +289,7 @@ impl Default for PlayerPreferences {
             adaptive: true,
             engine: 0,
             neural_upscale: false,
+            upscale_network: 2,
         }
     }
 }
@@ -387,6 +402,25 @@ mod tests {
     }
 
     #[test]
+    fn glass_replaces_the_old_switch_without_changing_the_saved_theme() {
+        let old: Preferences =
+            serde_json::from_str(r#"{"appearance":"light","translucent":true}"#).unwrap();
+        assert_eq!(old.appearance, Appearance::Light);
+        assert!(old.translucent);
+        assert!(old.compositor_blur);
+
+        let written = serde_json::to_string(&Preferences {
+            appearance: Appearance::Transparent,
+            compositor_blur: false,
+            ..old
+        })
+        .unwrap();
+        let read: Preferences = serde_json::from_str(&written).unwrap();
+        assert_eq!(read.appearance, Appearance::Transparent);
+        assert!(!read.compositor_blur);
+    }
+
+    #[test]
     fn updates_are_checked_unless_switched_off() {
         assert!(Preferences::default().check_updates);
         let read: Preferences = serde_json::from_str(r#"{"appearance":"light"}"#).unwrap();
@@ -420,6 +454,12 @@ mod tests {
             let read: Preferences = serde_json::from_str(&written).unwrap();
             assert_eq!(read.enhancement_profile(), profile);
         }
+    }
+
+    #[test]
+    fn neural_upscaling_prefers_the_automatic_network_by_default() {
+        // Real-ESRGAN below 720p, AnimeJaNai above it where it can run.
+        assert_eq!(PlayerPreferences::default().upscale_network, 2);
     }
 
     #[test]

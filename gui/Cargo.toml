@@ -60,7 +60,7 @@ keyring.workspace = true
 rfd = "0.17"
 serde = { workspace = true }
 serde_json.workspace = true
-slint = { version = "1.19", default-features = false, features = [
+slint = { version = "1.19.1", default-features = false, features = [
     "std",
     "compat-1-2",
     "backend-winit",
@@ -76,6 +76,12 @@ slint = { version = "1.19", default-features = false, features = [
 ] }
 raw-window-handle = "0.6"
 qrcode = { version = "0.14", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Share winit's libwayland connection because Wayland objects are connection-local.
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 # The GPUs' makers on Windows, from DXGI's adapter list, so the menu offers
 # the neural engines the machine can run. The version Slint's accessibility
@@ -103,5 +109,5 @@ assets = [
 ]
 
 [build-dependencies]
-slint-build = "1.19"
+slint-build = "1.19.1"
 winresource = { version = "0.1", default-features = false }

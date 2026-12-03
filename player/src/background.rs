@@ -44,6 +44,9 @@ pub struct Status {
     pub source_fps: Option<f64>,
     pub output_fps: Option<f64>,
     pub dropped_frames: u64,
+    /// How far the sound and the picture have parted, in seconds, positive
+    /// when the audio is ahead. `None` when mpv has nothing to measure yet.
+    pub avsync: Option<f64>,
     pub track_count: usize,
     pub subtitle_track: Option<i64>,
     pub audio_track: Option<i64>,
@@ -158,6 +161,7 @@ impl Player {
             source_fps: self.source_fps(),
             output_fps: self.output_fps(),
             dropped_frames: self.dropped_frames(),
+            avsync: self.avsync(),
             track_count: self.track_count(),
             subtitle_track: self.current_track(TrackKind::Subtitle),
             audio_track: self.current_track(TrackKind::Audio),

@@ -106,6 +106,18 @@ component QueueRow inherits Rectangle {
                 }
             }
 
+            // How much longer, while it runs. Only once there is a measurement:
+            // before that the line says "starting", which the label on the left
+            // already does.
+            if root.item.status == "running"
+                && root.item.detail != ""
+                && root.item.detail != "starting": Text {
+                text: root.item.detail;
+                color: MaterialPalette.on-surface-variant;
+                font-size: Typography.label-small-size;
+                vertical-alignment: center;
+            }
+
             if root.item.status != "running": Text {
                 text: root.item.detail != "" ? root.item.detail : root.item.dubber;
                 color: MaterialPalette.on-surface-variant;
@@ -239,12 +251,16 @@ export component EnhanceDialog inherits Rectangle {
     in property <bool> can-upscale;
     in property <bool> can-generate;
     in property <int> saved-profile: 1;
-    callback start(int, int, int);
+    /// The network the app is set to, offered here so a single file can be
+    /// improved with the other one.
+    in property <int> saved-network: 0;
+    callback start(int, int, int, int);
     callback dismiss();
 
     property <int> resolution: root.can-upscale ? 1 : 0;
     property <int> rate: root.can-generate ? 2 : 0;
     property <int> profile: root.saved-profile;
+    property <int> network: root.saved-network;
 
     width: 100%;
     height: 100%;
@@ -416,6 +432,27 @@ export component EnhanceDialog inherits Rectangle {
                     }
                 }
 
+                if root.can-upscale: VerticalLayout {
+                    spacing: Spacing.tight;
+
+                    Text {
+                        text: Tr.upscale-network;
+                        color: MaterialPalette.on-surface;
+                        font-size: Typography.label-large-size;
+                    }
+
+                    Dropdown {
+                        label: Tr.upscale-network;
+                        model: [
+                            { label: Tr.upscale-network-esrgan },
+                            { label: Tr.upscale-network-anime },
+                            { label: Tr.upscale-network-auto },
+                        ];
+                        current: root.network;
+                        selected(i) => { root.network = i; }
+                    }
+                }
+
                 HorizontalLayout {
                     spacing: Spacing.small;
                     alignment: end;
@@ -428,7 +465,7 @@ export component EnhanceDialog inherits Rectangle {
                     FilledButton {
                         text: Tr.enhance-start;
                         enabled: root.resolution > 0 || root.rate > 0;
-                        clicked => { root.start(root.resolution, root.rate, root.profile); }
+                        clicked => { root.start(root.resolution, root.rate, root.profile, root.network); }
                     }
                 }
             }

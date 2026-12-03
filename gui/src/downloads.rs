@@ -640,6 +640,27 @@ pub fn stop_enhance(window: &MainWindow, queue: &Rc<RefCell<Queue>>, index: usiz
     show(window, queue);
 }
 
+/// How much longer, roughly, in the interface's language.
+///
+/// Minutes are the smallest unit worth naming: the estimate moves by more than
+/// one between measurements early on, so "1 min 43 s" would claim a precision
+/// the measurement does not have.
+fn format_eta(seconds: f64, russian: bool) -> String {
+    let total = seconds.clamp(0.0, 47.0 * 3600.0).round() as u64;
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    match (russian, hours, minutes) {
+        (true, 0, 0) => "осталось меньше минуты".to_owned(),
+        (false, 0, 0) => "less than a minute left".to_owned(),
+        (true, 0, m) => format!("осталось ≈ {m} мин"),
+        (true, h, 0) => format!("осталось ≈ {h} ч"),
+        (true, h, m) => format!("осталось ≈ {h} ч {m:02} мин"),
+        (false, 0, m) => format!("~{m} min left"),
+        (false, h, 0) => format!("~{h} h left"),
+        (false, h, m) => format!("~{h} h {m:02} min left"),
+    }
+}
+
 fn pump_enhance(window: &MainWindow, queue: &Rc<RefCell<Queue>>) {
     let (at, source, choice, stop, engine) = {
         let mut queue = queue.borrow_mut();
@@ -672,10 +693,17 @@ fn pump_enhance(window: &MainWindow, queue: &Rc<RefCell<Queue>>) {
     let weak = window.as_weak();
     let queue_handle = Rc::clone(queue);
     let _ = slint::spawn_local(async move {
+        // When the last steady measurement of the fraction started, and what
+        // the estimate was. The rate is taken over ten seconds of the run, not
+        // since its beginning: the first frames wait for a TensorRT engine to
+        // load, and counting that would promise hours.
+        let mut mark: Option<(std::time::Instant, f32)> = None;
+        let mut eta: Option<f64> = None;
         while let Some(message) = receive.recv().await {
             let Some(window) = weak.upgrade() else {
                 break;
             };
+            let russian = window.get_lang() == "ru";
             let ended = matches!(message, Message::End(_));
             {
                 let mut queue = queue_handle.borrow_mut();
@@ -695,11 +723,35 @@ fn pump_enhance(window: &MainWindow, queue: &Rc<RefCell<Queue>>) {
                 match message {
                     Message::Progress(done) => {
                         entry.fraction = done.unwrap_or(0.0);
-                        entry.detail = if done.is_none() {
-                            "starting".to_owned()
-                        } else {
-                            String::new()
-                        };
+                        match done {
+                            // Every attempt (a retry at lower concurrency is one)
+                            // starts the measurement again from nothing.
+                            None => {
+                                mark = None;
+                                eta = None;
+                                entry.detail = "starting".to_owned();
+                            }
+                            Some(fraction) => {
+                                let now = std::time::Instant::now();
+                                match mark {
+                                    None => mark = Some((now, fraction)),
+                                    Some((since, from)) => {
+                                        let elapsed = now.duration_since(since).as_secs_f64();
+                                        let gained = f64::from(fraction - from);
+                                        if elapsed >= 10.0 && gained > 0.002 {
+                                            let estimate =
+                                                (1.0 - f64::from(fraction)) * elapsed / gained;
+                                            eta = Some(eta.map_or(estimate, |previous| {
+                                                previous * 0.6 + estimate * 0.4
+                                            }));
+                                            mark = Some((now, fraction));
+                                        }
+                                    }
+                                }
+                                entry.detail =
+                                    eta.map_or_else(String::new, |left| format_eta(left, russian));
+                            }
+                        }
                     }
                     Message::End(Outcome::Done(path)) => {
                         tracing::info!(path = %path.display(), "episode improved");
@@ -747,6 +799,16 @@ fn pump_enhance(window: &MainWindow, queue: &Rc<RefCell<Queue>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_estimate_is_named_in_the_language_and_in_minutes() {
+        assert_eq!(format_eta(30.0, true), "осталось меньше минуты");
+        assert_eq!(format_eta(30.0, false), "less than a minute left");
+        assert_eq!(format_eta(12.0 * 60.0, true), "осталось ≈ 12 мин");
+        assert_eq!(format_eta(12.0 * 60.0 + 30.0, false), "~12 min left");
+        assert_eq!(format_eta(3600.0, true), "осталось ≈ 1 ч");
+        assert_eq!(format_eta(65.0 * 60.0, false), "~1 h 05 min left");
+    }
 
     #[test]
     fn download_history_keeps_covers_and_accepts_old_entries() {
@@ -825,6 +887,7 @@ mod tests {
                 profile: anirust_player::enhance::Profile::Standard,
                 rate: 0,
                 display_millihz: 0,
+                network: anirust_player::frames::UpscaleNetwork::Esrgan,
             },
         ));
         let running_index = queue.entries.len();

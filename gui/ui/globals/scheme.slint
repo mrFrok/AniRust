@@ -13,7 +13,7 @@
 
 import { MaterialSchemes, MaterialScheme } from "@material";
 
-export enum Appearance { system, light, dark, amoled }
+export enum Appearance { system, light, dark, amoled, transparent }
 
 /// The accent colour. Coral is Anixart's own red, the one the phone client
 /// signs everything with; violet was AniRust's earlier default, a shade off
@@ -27,13 +27,21 @@ export enum Accent { coral, violet, blue, indigo, teal, green, amber, rose }
 export global Scheme {
     in property <Appearance> appearance: Appearance.system;
     in property <Accent> accent: Accent.coral;
-    /// The window's surfaces see-through, whatever the colour. The blur
-    /// behind them, where there is one, is the compositor's.
-    in property <bool> translucent: false;
-    /// How opaque the see-through window's background and its raised
-    /// surfaces (cards, panels) are.
-    private property <float> glass-base: 0.4;
-    private property <float> glass-raised: 0.55;
+    in property <bool> native-glass: false;
+    /// How much of the desktop the page itself lets through. The whole point
+    /// of the theme is that this is nearly nothing: content sits on opaque
+    /// surfaces, only the space between them is the desktop.
+    private property <float> glass-page: 0.0;
+    private property <float> glass-base: 0.35;
+    private property <float> glass-raised: 0.94;
+    // Where the window has its own alpha — Wayland and macOS today — the
+    // window itself is clear and the desktop shows through the page gaps,
+    // blurred by the compositor where it blurs. Where it does not, a clear
+    // background would paint black, so the gradient stands in for it and the
+    // theme stays a dark glass rather than a hole.
+    out property <brush> glass-window: root.native-glass
+        ? @linear-gradient(145deg, #293A4B00 0%, #171D2900 55%, #1E1A2500 100%)
+        : @linear-gradient(145deg, #293A4B 0%, #171D29 55%, #1E1A25 100%);
 
     /// Handed to `MaterialPalette.schemes` by the window.
     ///
@@ -51,13 +59,10 @@ export global Scheme {
     /// edge of the window. That is the smaller of the two prices: the other
     /// one is a client that stops noticing the desktop until it is restarted.
     out property <MaterialSchemes> schemes:
-        root.translucent ? root.glassify(root.shaped) : root.shaped;
-
-    /// The accent's scheme, shaped by the appearance.
-    property <MaterialSchemes> shaped:
         root.appearance == Appearance.system ? root.base
         : root.appearance == Appearance.light ? root.both(root.base.light)
         : root.appearance == Appearance.dark ? root.both(root.base.dark)
+        : root.appearance == Appearance.transparent ? root.both(root.glassify(root.base.dark))
         : root.both(root.blacken(root.base).dark);
 
     property <MaterialSchemes> base: root.neutral(root.scheme-of(root.accent));
@@ -74,114 +79,59 @@ export global Scheme {
              : root.coral-scheme;
     }
 
-    /// The surfaces given alpha, so the window shows through, about as much
-    /// as the desktop's own see-through windows: at the 0.65 first taken from
-    /// LibreFastbootFirmwareFlasher the graphite surfaces hid the wallpaper
-    /// almost entirely. The compositor's blur keeps the text readable.
-    pure function glassify(s: MaterialSchemes) -> MaterialSchemes {
+    /// Use the same dark ramp on both system schemes, so the text contrast
+    /// does not depend on the desktop or whether the compositor can blur it.
+    pure function glassify(s: MaterialScheme) -> MaterialScheme {
         return {
-            light: {
-                primary: s.light.primary,
-                surfaceTint: s.light.surfaceTint,
-                onPrimary: s.light.onPrimary,
-                primaryContainer: s.light.primaryContainer,
-                onPrimaryContainer: s.light.onPrimaryContainer,
-                secondary: s.light.secondary,
-                onSecondary: s.light.onSecondary,
-                secondaryContainer: s.light.secondaryContainer,
-                onSecondaryContainer: s.light.onSecondaryContainer,
-                tertiary: s.light.tertiary,
-                onTertiary: s.light.onTertiary,
-                tertiaryContainer: s.light.tertiaryContainer,
-                onTertiaryContainer: s.light.onTertiaryContainer,
-                error: s.light.error,
-                onError: s.light.onError,
-                errorContainer: s.light.errorContainer,
-                onErrorContainer: s.light.onErrorContainer,
-                background: s.light.background.with-alpha(root.glass-base),
-                onBackground: s.light.onBackground,
-                surface: s.light.surface.with-alpha(root.glass-base),
-                onSurface: s.light.onSurface,
-                surfaceVariant: s.light.surfaceVariant,
-                onSurfaceVariant: s.light.onSurfaceVariant,
-                outline: s.light.outline,
-                outlineVariant: s.light.outlineVariant,
-                shadow: s.light.shadow,
-                scrim: s.light.scrim,
-                inverseSurface: s.light.inverseSurface,
-                inverseOnSurface: s.light.inverseOnSurface,
-                inversePrimary: s.light.inversePrimary,
-                primaryFixed: s.light.primaryFixed,
-                onPrimaryFixed: s.light.onPrimaryFixed,
-                primaryFixedDim: s.light.primaryFixedDim,
-                onPrimaryFixedVariant: s.light.onPrimaryFixedVariant,
-                secondaryFixed: s.light.secondaryFixed,
-                onSecondaryFixed: s.light.onSecondaryFixed,
-                secondaryFixedDim: s.light.secondaryFixedDim,
-                onSecondaryFixedVariant: s.light.onSecondaryFixedVariant,
-                tertiaryFixed: s.light.tertiaryFixed,
-                onTertiaryFixed: s.light.onTertiaryFixed,
-                tertiaryFixedDim: s.light.tertiaryFixedDim,
-                onTertiaryFixedVariant: s.light.onTertiaryFixedVariant,
-                surfaceDim: s.light.surfaceDim.with-alpha(root.glass-base),
-                surfaceBright: s.light.surfaceBright.with-alpha((root.glass-base + root.glass-raised) / 2),
-                surfaceContainerLowest: s.light.surfaceContainerLowest.with-alpha(root.glass-raised),
-                surfaceContainerLow: s.light.surfaceContainerLow.with-alpha(root.glass-raised),
-                surfaceContainer: s.light.surfaceContainer.with-alpha(root.glass-raised),
-                surfaceContainerHigh: s.light.surfaceContainerHigh.with-alpha(root.glass-raised),
-                surfaceContainerHighest: s.light.surfaceContainerHighest.with-alpha(root.glass-raised),
-            },
-            dark: {
-                primary: s.dark.primary,
-                surfaceTint: s.dark.surfaceTint,
-                onPrimary: s.dark.onPrimary,
-                primaryContainer: s.dark.primaryContainer,
-                onPrimaryContainer: s.dark.onPrimaryContainer,
-                secondary: s.dark.secondary,
-                onSecondary: s.dark.onSecondary,
-                secondaryContainer: s.dark.secondaryContainer,
-                onSecondaryContainer: s.dark.onSecondaryContainer,
-                tertiary: s.dark.tertiary,
-                onTertiary: s.dark.onTertiary,
-                tertiaryContainer: s.dark.tertiaryContainer,
-                onTertiaryContainer: s.dark.onTertiaryContainer,
-                error: s.dark.error,
-                onError: s.dark.onError,
-                errorContainer: s.dark.errorContainer,
-                onErrorContainer: s.dark.onErrorContainer,
-                background: s.dark.background.with-alpha(root.glass-base),
-                onBackground: s.dark.onBackground,
-                surface: s.dark.surface.with-alpha(root.glass-base),
-                onSurface: s.dark.onSurface,
-                surfaceVariant: s.dark.surfaceVariant,
-                onSurfaceVariant: s.dark.onSurfaceVariant,
-                outline: s.dark.outline,
-                outlineVariant: s.dark.outlineVariant,
-                shadow: s.dark.shadow,
-                scrim: s.dark.scrim,
-                inverseSurface: s.dark.inverseSurface,
-                inverseOnSurface: s.dark.inverseOnSurface,
-                inversePrimary: s.dark.inversePrimary,
-                primaryFixed: s.dark.primaryFixed,
-                onPrimaryFixed: s.dark.onPrimaryFixed,
-                primaryFixedDim: s.dark.primaryFixedDim,
-                onPrimaryFixedVariant: s.dark.onPrimaryFixedVariant,
-                secondaryFixed: s.dark.secondaryFixed,
-                onSecondaryFixed: s.dark.onSecondaryFixed,
-                secondaryFixedDim: s.dark.secondaryFixedDim,
-                onSecondaryFixedVariant: s.dark.onSecondaryFixedVariant,
-                tertiaryFixed: s.dark.tertiaryFixed,
-                onTertiaryFixed: s.dark.onTertiaryFixed,
-                tertiaryFixedDim: s.dark.tertiaryFixedDim,
-                onTertiaryFixedVariant: s.dark.onTertiaryFixedVariant,
-                surfaceDim: s.dark.surfaceDim.with-alpha(root.glass-base),
-                surfaceBright: s.dark.surfaceBright.with-alpha((root.glass-base + root.glass-raised) / 2),
-                surfaceContainerLowest: s.dark.surfaceContainerLowest.with-alpha(root.glass-raised),
-                surfaceContainerLow: s.dark.surfaceContainerLow.with-alpha(root.glass-raised),
-                surfaceContainer: s.dark.surfaceContainer.with-alpha(root.glass-raised),
-                surfaceContainerHigh: s.dark.surfaceContainerHigh.with-alpha(root.glass-raised),
-                surfaceContainerHighest: s.dark.surfaceContainerHighest.with-alpha(root.glass-raised),
-            },
+            primary: s.primary,
+            surfaceTint: s.surfaceTint,
+            onPrimary: s.onPrimary,
+            primaryContainer: s.primaryContainer,
+            onPrimaryContainer: s.onPrimaryContainer,
+            secondary: s.secondary,
+            onSecondary: s.onSecondary,
+            secondaryContainer: s.secondaryContainer,
+            onSecondaryContainer: s.onSecondaryContainer,
+            tertiary: s.tertiary,
+            onTertiary: s.onTertiary,
+            tertiaryContainer: s.tertiaryContainer,
+            onTertiaryContainer: s.onTertiaryContainer,
+            error: s.error,
+            onError: s.onError,
+            errorContainer: s.errorContainer,
+            onErrorContainer: s.onErrorContainer,
+            background: s.background.with-alpha(root.glass-page),
+            onBackground: s.onBackground,
+            surface: s.surface.with-alpha(root.glass-base),
+            onSurface: s.onSurface,
+            surfaceVariant: s.surfaceVariant,
+            onSurfaceVariant: s.onSurfaceVariant,
+            outline: s.outline,
+            outlineVariant: s.outlineVariant,
+            shadow: s.shadow,
+            scrim: s.scrim,
+            inverseSurface: s.inverseSurface,
+            inverseOnSurface: s.inverseOnSurface,
+            inversePrimary: s.inversePrimary,
+            primaryFixed: s.primaryFixed,
+            onPrimaryFixed: s.onPrimaryFixed,
+            primaryFixedDim: s.primaryFixedDim,
+            onPrimaryFixedVariant: s.onPrimaryFixedVariant,
+            secondaryFixed: s.secondaryFixed,
+            onSecondaryFixed: s.onSecondaryFixed,
+            secondaryFixedDim: s.secondaryFixedDim,
+            onSecondaryFixedVariant: s.onSecondaryFixedVariant,
+            tertiaryFixed: s.tertiaryFixed,
+            onTertiaryFixed: s.onTertiaryFixed,
+            tertiaryFixedDim: s.tertiaryFixedDim,
+            onTertiaryFixedVariant: s.onTertiaryFixedVariant,
+            surfaceDim: s.surfaceDim.with-alpha(root.glass-base),
+            surfaceBright: s.surfaceBright.with-alpha(root.glass-raised),
+            surfaceContainerLowest: s.surfaceContainerLowest.with-alpha(root.glass-raised),
+            surfaceContainerLow: s.surfaceContainerLow.with-alpha(root.glass-raised),
+            surfaceContainer: s.surfaceContainer.with-alpha(root.glass-raised),
+            surfaceContainerHigh: s.surfaceContainerHigh.with-alpha(root.glass-raised),
+            surfaceContainerHighest: s.surfaceContainerHighest.with-alpha(root.glass-raised),
         };
     }
 

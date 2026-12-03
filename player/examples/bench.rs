@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use anirust_player::frames::UpscaleNetwork;
 use anirust_player::{
     Backend, Enhancement, FrameGeneration, Mlrt, Networks, RifeInstall, TargetRate, bench, frames,
 };
@@ -25,6 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..FrameGeneration::default()
         }),
         upscale: has("--upscale"),
+        network: if has("--span") {
+            UpscaleNetwork::Anime
+        } else {
+            UpscaleNetwork::Esrgan
+        },
         ..Enhancement::default()
     };
     let rife;

@@ -2,28 +2,21 @@
 # Crates are added as their phase lands, so the workspace never carries an
 # empty package: extract (phase 2), player (phase 3), core + gui (phase 4).
 members = ["api", "extract", "player", "download", "cli", "gui"]
-exclude = ["vendor/i-slint-renderer-femtovg"]
 resolver = "3"
 
-[patch.crates-io]
-# Backport the Slint 1.19 glyph alignment fix until it ships in a release.
-# https://github.com/slint-ui/slint/pull/15003
-i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
-
 [workspace.package]
-version = "1.1.6"
+version = "1.1.7"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
 authors = ["mrfrok"]
 repository = "https://github.com/mrfrok/AniRust"
-homepage = "https://github.com/mrfrok/AniRust"
 
 [workspace.dependencies]
-anirust-api = { path = "api", version = "1.1.6" }
-anirust-extract = { path = "extract", version = "1.1.6" }
-anirust-player = { path = "player", version = "1.1.6" }
-anirust-download = { path = "download", version = "1.1.6" }
+anirust-api = { path = "api", version = "1.1.7" }
+anirust-extract = { path = "extract", version = "1.1.7" }
+anirust-player = { path = "player", version = "1.1.7" }
+anirust-download = { path = "download", version = "1.1.7" }
 
 # Async runtime
 tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
@@ -55,7 +48,6 @@ reqwest = { version = "0.13", default-features = false, features = [
     "cookies",
 ] }
 url = "2.5"
-bytes = "1.12"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -71,7 +63,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Extractors
-scraper = "0.27"
 regex = "1.13"
 
 # CLI

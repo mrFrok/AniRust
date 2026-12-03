@@ -327,7 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if state.starts_with("profile-teal") {
         ui.set_accent(Accent::Teal);
         ui.set_accent_index(3);
-        ui.set_translucent(state == "profile-teal-glass");
+        ui.set_native_glass(state == "profile-teal-glass");
     }
     // A release that is only announced; a team note; the whole franchise.
     if state == "release-announced" {
@@ -757,8 +757,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         let accept = Rc::new(std::cell::Cell::new(None));
         let accepted = Rc::clone(&accept);
-        ui.on_enhance_download(move |i, resolution, fps, profile| {
-            accepted.set(Some((i, resolution, fps, profile)));
+        ui.on_enhance_download(move |i, resolution, fps, profile, network| {
+            accepted.set(Some((i, resolution, fps, profile, network)));
         });
         match state.as_str() {
             "downloads-enhance-resolution" => press(Key::Return),
@@ -775,14 +775,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 press(Key::Return);
                 press(Key::DownArrow);
                 press(Key::Return);
-                for _ in 0..5 {
+                for _ in 0..3 {
                     press(Key::Tab);
                 }
                 press(Key::Return);
                 press(Key::Tab);
                 press(Key::Tab);
+                press(Key::Tab);
                 press(Key::Return);
-                assert_eq!(accept.get(), Some((0, 3, 3, 4)));
+                assert_eq!(accept.get(), Some((0, 3, 3, 2, 0)));
             }
             "downloads-enhance-mouse" => {
                 let position =
@@ -790,7 +791,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.dispatch_event(WindowEvent::PointerMoved { position });
                 window.dispatch_event(WindowEvent::PointerPressed { position, button });
                 window.dispatch_event(WindowEvent::PointerReleased { position, button });
-                assert_eq!(accept.get(), Some((0, 1, 2, 2)));
+                assert_eq!(accept.get(), Some((0, 1, 2, 1, 0)));
             }
             _ => {}
         }

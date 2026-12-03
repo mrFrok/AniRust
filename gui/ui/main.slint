@@ -46,7 +46,7 @@ export component MainWindow inherits Window {
     // window sizing itself from that layout would be reading its own output.
     max-width: 100000px;
     max-height: 100000px;
-    background: MaterialPalette.background;
+    background: root.appearance == Appearance.transparent ? Scheme.glass-window : MaterialPalette.background;
 
     // Language, pushed from Rust and mirrored into the global so every string
     // on screen re-evaluates the moment it changes.
@@ -55,7 +55,7 @@ export component MainWindow inherits Window {
         Tr.lang = root.lang;
         Scheme.appearance = root.appearance;
         Scheme.accent = root.accent;
-        Scheme.translucent = root.translucent;
+        Scheme.native-glass = root.native-glass;
         MaterialPalette.schemes = root.schemes;
         root.measure();
         root.update-metrics();
@@ -88,10 +88,12 @@ export component MainWindow inherits Window {
     changed appearance => { Scheme.appearance = root.appearance; }
     in property <Accent> accent: Accent.coral;
     changed accent => { Scheme.accent = root.accent; }
-    in property <bool> translucent: false;
-    changed translucent => { Scheme.translucent = root.translucent; }
+    in property <bool> native-glass: false;
+    changed native-glass => { Scheme.native-glass = root.native-glass; }
+    in property <bool> glass-blur-available: false;
+    in property <bool> compositor-blur: true;
     callback select-accent(int);
-    callback set-translucent(bool);
+    callback set-compositor-blur(bool);
 
     // The scheme, mirrored here so it can be pushed.
     //
@@ -355,8 +357,8 @@ export component MainWindow inherits Window {
     in property <int> current-index: 0;
     /// The player fills the window, with the release stepped aside.
     in-out property <bool> theatre: false;
-    /// Mirrored up from the player so the status timer can leave the seek bar
-    /// alone while it is being dragged.
+    /// Lets the status timer hold the time label while the seek bar follows
+    /// the pointer or waits for the player's clock.
     out property <bool> scrubbing: player.scrubbing;
 
     callback toggle-pause();
@@ -406,6 +408,10 @@ export component MainWindow inherits Window {
     callback fetch-runtime(bool);
     callback toggle-neural-upscale();
     callback set-neural-upscale(bool);
+    /// Which network doubles the picture: 0 Real-ESRGAN, 1 AnimeJaNai,
+    /// 2 automatic.
+    in property <int> upscale-network: 0;
+    callback set-upscale-network(int);
 
     // The machine test: "" when there is nothing to show, else "offer",
     // "running" or "done", with the step it is on and what it found.
@@ -419,7 +425,7 @@ export component MainWindow inherits Window {
     in property <bool> enhance-can-generate: false;
     in property <int> enhance-profile: 1;
     private property <int> enhance-index: -1;
-    callback enhance-download(int, int, int, int);
+    callback enhance-download(int, int, int, int, int);
     in property <bool> download-playback-error: false;
     in property <string> local-playback-title;
     callback play-download(int);
@@ -764,8 +770,31 @@ export component MainWindow inherits Window {
             ui-scale: root.ui-scale-choice;
             appearance: root.appearance-choice;
             accent: root.accent-index;
-            translucent: root.translucent;
+            glass-selected: root.appearance == Appearance.transparent;
+            desktop-glass: root.native-glass;
+            glass-blur-available: root.glass-blur-available;
+            compositor-blur: root.compositor-blur;
             remember-player: root.remember-player;
+            neural-upscale: root.neural-upscale;
+            upscale-network: root.upscale-network;
+            adaptive: root.adaptive;
+            interpolation: root.interpolation;
+            force-4k: root.force-4k;
+            normalize: root.normalize;
+            frames-available: root.frames-available;
+            engine-ready: root.engine-ready;
+            frame-rate: root.frame-rate;
+            rife-model: root.rife-model;
+            neural-engine: root.neural-engine;
+            engine-choices: root.engine-choices;
+            recommended-engine: root.recommended-engine;
+            display-fps: root.display-fps;
+            subtitle-scale: root.subtitle-scale;
+            decoder: root.decoder;
+            upscale: root.upscale;
+            upscale-quality: root.upscale-quality;
+            picture: root.picture;
+            ass-override: root.ass-override;
             discord-available: root.discord-available;
             discord-presence: root.discord-presence;
             check-updates: root.check-updates;
@@ -778,8 +807,23 @@ export component MainWindow inherits Window {
             select-ui-scale(i) => { root.select-ui-scale(i); }
             select-appearance(i) => { root.select-appearance(i); }
             select-accent(i) => { root.select-accent(i); }
-            set-translucent(on) => { root.set-translucent(on); }
+            set-compositor-blur(on) => { root.set-compositor-blur(on); }
             set-remember-player(on) => { root.set-remember-player(on); }
+            toggle-neural-upscale => { root.toggle-neural-upscale(); }
+            set-upscale-network(i) => { root.set-upscale-network(i); }
+            toggle-adaptive => { root.toggle-adaptive(); }
+            toggle-interpolation => { root.toggle-interpolation(); }
+            toggle-force-4k => { root.toggle-force-4k(); }
+            toggle-normalize => { root.toggle-normalize(); }
+            set-frame-rate(i) => { root.set-frame-rate(i); }
+            set-rife-model(i) => { root.set-rife-model(i); }
+            set-neural-engine(i) => { root.set-neural-engine(i); }
+            set-subtitle-scale(i) => { root.set-subtitle-scale(i); }
+            set-decoder(i) => { root.set-decoder(i); }
+            set-upscale(i) => { root.set-upscale(i); }
+            set-upscale-quality(i) => { root.set-upscale-quality(i); }
+            set-picture(i) => { root.set-picture(i); }
+            toggle-ass-override => { root.toggle-ass-override(); }
             set-discord-presence(on) => { root.set-discord-presence(on); }
             test-machine => { root.bench-start(); }
             set-check-updates(on) => { root.set-check-updates(on); }
@@ -1015,6 +1059,7 @@ export component MainWindow inherits Window {
             engine-fetchable: root.engine-fetchable;
             runtime-fetch: root.runtime-fetch;
             neural-upscale: root.neural-upscale;
+            upscale-network: root.upscale-network;
             display-fps: root.display-fps;
             adaptive: root.adaptive;
             qualities: root.qualities;
@@ -1043,6 +1088,7 @@ export component MainWindow inherits Window {
             set-speed(v) => { root.set-speed(v); }
             set-upscale(v) => { root.set-upscale(v); }
             set-upscale-quality(v) => { root.set-upscale-quality(v); }
+            set-upscale-network(v) => { root.set-upscale-network(v); }
             set-quality(v) => { root.set-quality(v); }
             set-decoder(v) => { root.set-decoder(v); }
             set-subtitle-track(v) => { root.set-subtitle-track(v); }
@@ -1331,10 +1377,11 @@ export component MainWindow inherits Window {
         can-upscale: root.enhance-can-upscale;
         can-generate: root.enhance-can-generate;
         saved-profile: root.enhance-profile;
-        start(resolution, rate, profile) => {
+        saved-network: root.upscale-network;
+        start(resolution, rate, profile, network) => {
             let index = root.enhance-index;
             root.enhance-index = -1;
-            root.enhance-download(index, resolution, rate, profile);
+            root.enhance-download(index, resolution, rate, profile, network);
         }
         dismiss => { root.enhance-index = -1; }
     }
@@ -1393,9 +1440,14 @@ export component MainWindow inherits Window {
     // for; the three that have no counterpart there — skipping an opening,
     // upscaling, interpolation — take letters YouTube leaves free.
     keys := FocusScope {
+        // The key as the Latin layout has it, assigned once per press: the
+        // shortcuts below compare this rather than what the layout typed, so
+        // they work on ЙЦУКЕН as well (see [`latin-key`]).
+        private property <string> pressed: "";
         // Browsing controls keep their own pointer focus, including sheets.
         focus-on-click: root.screen != "home";
         key-pressed(event) => {
+            pressed = root.latin-key(event.text);
             if (root.neural-prompt) {
                 if (event.text == Key.Escape) {
                     root.neural-prompt = false;
@@ -1414,40 +1466,39 @@ export component MainWindow inherits Window {
             if (root.show-sign-in || root.comments-open || root.notifications-open || root.collection-editor-open || root.collection-picker-open || root.settings-open || root.report-open || root.deletion-open || root.editor-open || root.admin-open || root.confirm-sign-out || root.franchise-open || !root.playing) { return reject; }
 
             // ---- transport ----
-            if (event.text == " " || event.text == "k") { root.toggle-pause(); return accept; }
-            if (event.text == "j") { root.seek-relative(-10); return accept; }
-            if (event.text == "l") { root.seek-relative(10); return accept; }
+            if (pressed == " " || pressed == "k") { root.toggle-pause(); return accept; }
+            if (pressed == "j") { root.seek-relative(-10); return accept; }
+            if (pressed == "l") { root.seek-relative(10); return accept; }
             if (event.text == Key.LeftArrow) { root.seek-relative(-5); return accept; }
             if (event.text == Key.RightArrow) { root.seek-relative(5); return accept; }
             if (event.text == Key.Home) { root.seek-fraction(0); return accept; }
             if (event.text == Key.End) { root.seek-fraction(1); return accept; }
 
             // Digits jump to tenths of the episode, as they do everywhere.
+            // The row is the same on both layouts, so the raw text is read.
             if (event.text >= "0" && event.text <= "9") {
                 root.seek-fraction(digit(event.text) / 10);
                 return accept;
             }
 
             // ---- episodes ----
-            // Shift may or may not upper-case the letter, depending on the
-            // platform's keyboard layer; either is the same key.
-            if ((event.text == "p" || event.text == "P") && event.modifiers.shift) { root.previous-episode(); return accept; }
-            if ((event.text == "n" || event.text == "N") && event.modifiers.shift) { root.next-episode(); return accept; }
+            if (pressed == "p" && event.modifiers.shift) { root.previous-episode(); return accept; }
+            if (pressed == "n" && event.modifiers.shift) { root.next-episode(); return accept; }
 
             // ---- sound ----
-            if (event.text == "m") { root.toggle-muted(); return accept; }
+            if (pressed == "m") { root.toggle-muted(); return accept; }
             if (event.text == Key.UpArrow) { root.adjust-volume(5); return accept; }
             if (event.text == Key.DownArrow) { root.adjust-volume(-5); return accept; }
 
             // ---- rate, and stepping while paused ----
-            if (event.text == "<") { root.adjust-speed(-1); return accept; }
-            if (event.text == ">") { root.adjust-speed(1); return accept; }
-            if (event.text == ",") { root.step-frame(false); return accept; }
-            if (event.text == ".") { root.step-frame(true); return accept; }
+            if (pressed == "<") { root.adjust-speed(-1); return accept; }
+            if (pressed == ">") { root.adjust-speed(1); return accept; }
+            if (pressed == ",") { root.step-frame(false); return accept; }
+            if (pressed == ".") { root.step-frame(true); return accept; }
 
             // ---- the screen ----
-            if (event.text == "f") { root.toggle-fullscreen(); return accept; }
-            if (event.text == "t" && root.screen != "local-playback") { root.theatre = !root.theatre; return accept; }
+            if (pressed == "f") { root.toggle-fullscreen(); return accept; }
+            if (pressed == "t" && root.screen != "local-playback") { root.theatre = !root.theatre; return accept; }
             if (event.text == Key.Escape) {
                 if (root.screen == "local-playback" && root.player-sheet != "") {
                     root.player-sheet = "";
@@ -1460,17 +1511,17 @@ export component MainWindow inherits Window {
             }
 
             // ---- ours ----
-            if (event.text == "c") { root.toggle-captions(); return accept; }
-            if (event.text == "s") { root.skip-opening(false); return accept; }
-            if (event.text == "u") { root.set-upscale(Math.mod(root.upscale + 1, 7)); return accept; }
-            if (event.text == "i") { root.toggle-interpolation(); return accept; }
-            if (event.text == "r") { root.toggle-repeat(); return accept; }
-            if ((event.text == "p" || event.text == "P") && event.modifiers.control) { root.screenshot(false); return accept; }
-            if (event.text == "p") { root.screenshot(true); return accept; }
-            if ((event.text == "z" || event.text == "Z") && event.modifiers.shift) { root.step-audio-delay(-1); return accept; }
-            if ((event.text == "x" || event.text == "X") && event.modifiers.shift) { root.step-audio-delay(1); return accept; }
-            if (event.text == "z") { root.step-subtitle-delay(-1); return accept; }
-            if (event.text == "x") { root.step-subtitle-delay(1); return accept; }
+            if (pressed == "c") { root.toggle-captions(); return accept; }
+            if (pressed == "s") { root.skip-opening(false); return accept; }
+            if (pressed == "u") { root.set-upscale(Math.mod(root.upscale + 1, 7)); return accept; }
+            if (pressed == "i") { root.toggle-interpolation(); return accept; }
+            if (pressed == "r") { root.toggle-repeat(); return accept; }
+            if (pressed == "p" && event.modifiers.control) { root.screenshot(false); return accept; }
+            if (pressed == "p") { root.screenshot(true); return accept; }
+            if (pressed == "z" && event.modifiers.shift) { root.step-audio-delay(-1); return accept; }
+            if (pressed == "x" && event.modifiers.shift) { root.step-audio-delay(1); return accept; }
+            if (pressed == "z") { root.step-subtitle-delay(-1); return accept; }
+            if (pressed == "x") { root.step-subtitle-delay(1); return accept; }
             reject
         }
     }
@@ -1481,5 +1532,39 @@ export component MainWindow inherits Window {
         text == "1" ? 1 : text == "2" ? 2 : text == "3" ? 3 : text == "4" ? 4
             : text == "5" ? 5 : text == "6" ? 6 : text == "7" ? 7 : text == "8" ? 8
             : text == "9" ? 9 : 0
+    }
+
+    /// The key that was pressed, named as the Latin layout names it.
+    ///
+    /// Slint reports the character a layout produced, so on ЙЦУКЕН the key
+    /// under "f" arrives as "а" and every letter shortcut misses — the same
+    /// trap every player that matches text falls into. Reading the physical
+    /// key instead is what makes YouTube's shortcuts work in either layout,
+    /// and it is what this does: the Russian letters map to the Latin key on
+    /// the same cap, everything else comes back as it is (lower-cased, so a
+    /// check never needs both cases).
+    pure function latin-key(text: string) -> string {
+        // Shifted punctuation first: these keys carry , . ; ' [ ] unshifted,
+        // and lower-casing "Б" would lose the "<" the speed shortcut wants.
+        if (text == "Б") { return "<"; }
+        if (text == "Ю") { return ">"; }
+        if (text == "Ж") { return ":"; }
+        if (text == "Э") { return "\""; }
+        if (text == "Х") { return "{"; }
+        if (text == "Ъ") { return "}"; }
+        latin-letter(text.to-lowercase())
+    }
+
+    /// The unshifted Latin key on the same cap as `text`, or `text` itself.
+    pure function latin-letter(text: string) -> string {
+        text == "й" ? "q" : text == "ц" ? "w" : text == "у" ? "e" : text == "к" ? "r"
+            : text == "е" ? "t" : text == "н" ? "y" : text == "г" ? "u" : text == "ш" ? "i"
+            : text == "щ" ? "o" : text == "з" ? "p" : text == "х" ? "[" : text == "ъ" ? "]"
+            : text == "ф" ? "a" : text == "ы" ? "s" : text == "в" ? "d" : text == "а" ? "f"
+            : text == "п" ? "g" : text == "р" ? "h" : text == "о" ? "j" : text == "л" ? "k"
+            : text == "д" ? "l" : text == "ж" ? ";" : text == "э" ? "'" : text == "я" ? "z"
+            : text == "ч" ? "x" : text == "с" ? "c" : text == "м" ? "v" : text == "и" ? "b"
+            : text == "т" ? "n" : text == "ь" ? "m" : text == "б" ? "," : text == "ю" ? "."
+            : text == "ё" ? "`" : text
     }
 }

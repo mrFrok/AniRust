@@ -271,6 +271,12 @@ struct Live {
     /// Counts how often the UI asked for a frame, which distinguishes "nothing
     /// is repainting" from "repainting but mpv has nothing".
     draw_calls: u64,
+    /// A frame was drawn into a surface and handed to the UI since the last
+    /// `AfterRendering`.
+    ///
+    /// `report_swap` is a report about the screen, so it may only be sent for
+    /// a frame that actually got there — see the call site.
+    presented: bool,
 }
 
 /// Bridges a [`Player`] to a Slint window.
@@ -395,6 +401,20 @@ impl VideoBridge {
         (size.0 > 0 && size.1 > 0).then_some(size)
     }
 
+    /// How many frames mpv has drawn into the window since it was attached.
+    ///
+    /// A seek with the neural filters on takes seconds to produce a picture
+    /// again, and this is the only honest answer to "is there one yet": the
+    /// clock moves as soon as the demuxer does, the counter only when a frame
+    /// actually reached the surface.
+    #[must_use]
+    pub fn frames_drawn(&self) -> u64 {
+        self.live
+            .borrow()
+            .as_ref()
+            .map_or(0, |live| live.frames_drawn)
+    }
+
     /// Hooks the bridge into a window's render loop.
     ///
     /// `on_frame` receives the borrowed texture whenever a new frame was
@@ -484,6 +504,7 @@ impl VideoBridge {
                         match draw(player, live, surface_size, &rendered) {
                             Ok(Some(image)) => {
                                 live.frames_drawn += 1;
+                                live.presented = true;
                                 // Evidence that the texture path is alive, at
                                 // a cadence that does not flood a log.
                                 if live.frames_drawn % 120 == 1 {
@@ -503,11 +524,19 @@ impl VideoBridge {
                     }
 
                     RenderingState::AfterRendering => {
-                        if let Some(live) = live.borrow().as_ref() {
-                            // Frame pacing and interpolation depend on mpv
-                            // being told when a frame actually reached the
-                            // screen.
-                            live.renderer.report_swap();
+                        if let Some(live) = live.borrow_mut().as_mut() {
+                            // Only a frame that was drawn and handed over has
+                            // reached the screen. Reporting a swap for every
+                            // repaint — including the ones that only redrew
+                            // the controls over an unchanged picture — taught
+                            // mpv that flips happen instantly: its vsync
+                            // estimate drifted, frame timing followed it, and
+                            // sound and picture slowly parted. One report per
+                            // frame, cleared here so it is never counted twice.
+                            if live.presented {
+                                live.presented = false;
+                                live.renderer.report_swap();
+                            }
                         }
 
                         // Ask for the next frame from inside the render loop,
@@ -625,6 +654,7 @@ fn setup(
         surfaces: None,
         frames_drawn: 0,
         draw_calls: 0,
+        presented: false,
     })
 }
 
@@ -685,16 +715,25 @@ fn draw(
     // `needs_redraw` *consumes* it, and mpv will not offer the same frame
     // twice — so an early return after asking loses that frame for good,
     // which presents as a stall rather than as the error it really is.
-    if live
+    let had_surfaces = live.surfaces.is_some();
+    let resized = live
         .surfaces
         .as_ref()
-        .is_none_or(|s| !s.matches(width, height))
-    {
+        .is_none_or(|s| !s.matches(width, height));
+    if resized {
         tracing::debug!(width, height, "(re)creating the video surfaces");
         live.surfaces = Some(Surfaces::new(&live.gl, width, height)?);
     }
 
-    let redraw = live.renderer.needs_redraw();
+    let needed = live.renderer.needs_redraw();
+
+    // The image the interface holds names a texture from the set that has just
+    // been replaced, and it is stretched over the new window until another
+    // frame arrives — the smeared bands seen for a moment when leaving full
+    // screen. mpv can draw the frame it still has at the new size, so a resize
+    // asks for that even when it has nothing new. Not for the first set: there
+    // is no frame to repeat yet, and a fresh texture is uninitialised.
+    let redraw = needed || (resized && had_surfaces);
 
     // One line a second tells a stalled pipeline from a working one. Debug
     // level: in a release build this is noise, and the interface already

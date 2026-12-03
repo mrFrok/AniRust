@@ -11,12 +11,15 @@
 //! integrated one the lighter.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anirust_player::frames::{self, UpscaleNetwork};
 use anirust_player::{
-    Backend, Enhancement, FrameGeneration, Mlrt, Networks, RifeInstall, TargetRate, bench,
+    Backend, Enhancement, FrameGeneration, Mlrt, Networks, RifeInstall, RifeModel, TargetRate,
+    bench,
 };
 
 use slint::ComponentHandle;
@@ -326,6 +329,115 @@ fn run(engine: usize, step: &dyn Fn(i32)) -> Found {
         neural,
         sharpness: if neural { 2 } else { shader_sharpness(vendors) },
     }
+}
+
+/// The flag the program is started with to measure which upscaling network
+/// this machine can carry. Kept apart from the first-run test: it must run
+/// without a window and only once, and its answer is cached.
+pub const AUTO_FLAG: &str = "--auto-network-test";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct AutoNetwork {
+    engine: usize,
+    /// 1 when Real-ESRGAN keeps up, 2 when only AnimeJaNai does.
+    choice: usize,
+}
+
+fn auto_cache_path() -> PathBuf {
+    frames::work_dir().join("auto-network.json")
+}
+
+/// The last measurement for this engine, if there is one.
+#[must_use]
+pub fn cached_auto_network(engine: usize) -> Option<usize> {
+    let text = std::fs::read_to_string(auto_cache_path()).ok()?;
+    let kept: AutoNetwork = serde_json::from_str(&text).ok()?;
+    (kept.engine == engine && matches!(kept.choice, 1 | 2)).then_some(kept.choice)
+}
+
+fn remember_auto_network(engine: usize, choice: usize) {
+    let path = auto_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("json.tmp");
+    let Ok(text) = serde_json::to_vec_pretty(&AutoNetwork { engine, choice }) else {
+        return;
+    };
+    if std::fs::write(&temporary, text).is_ok() {
+        let _ = std::fs::rename(temporary, path);
+    }
+}
+
+/// Starts the measurement in a process of its own, unless one was already
+/// made for this engine. The caller keeps using AnimeJaNai until it lands.
+pub fn spawn_auto_network(engine: usize) {
+    if cached_auto_network(engine).is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = std::process::Command::new(exe)
+        .arg(AUTO_FLAG)
+        .arg(engine.to_string())
+        .env(
+            "ANIRUST_SCRIPT_DIR",
+            frames::work_dir().join("auto-network-test"),
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// The child's side: measures Real-ESRGAN first, then AnimeJaNai, and keeps
+/// the answer next to the other cache files. Both run the same 720p test
+/// source at 60 fps with the upscale on, which is the heaviest thing the
+/// player asks a card to do.
+pub fn auto_child_main(engine: &str) {
+    let engine: usize = engine.parse().unwrap_or(0);
+    let Some(backend) = engine
+        .checked_sub(1)
+        .and_then(|at| Backend::ALL.get(at).copied())
+    else {
+        return;
+    };
+    let Some(mlrt) = Mlrt::find(backend) else {
+        return;
+    };
+    frames::prepare_vapoursynth();
+    let enhancement = |network| Enhancement {
+        frames: Some(FrameGeneration {
+            rate: TargetRate::Sixty,
+            model: RifeModel::Quality,
+            max_height: 720,
+        }),
+        upscale: true,
+        network,
+        ..Enhancement::default()
+    };
+    let measure = |network| {
+        bench::measure(
+            Networks::Mlrt(&mlrt),
+            enhancement(network),
+            Duration::from_secs(300),
+            Duration::from_secs(4),
+        )
+        .ok()
+        .flatten()
+    };
+    let esrgan_keeps_up =
+        measure(UpscaleNetwork::Esrgan).is_some_and(|measured| measured.keeps_up());
+    // The light network is the fallback even when it does not keep up: the
+    // adaptive watch can lower the load from there, and the script falls back
+    // to Real-ESRGAN if it is not installed.
+    let choice = if esrgan_keeps_up { 1 } else { 2 };
+    if !esrgan_keeps_up {
+        let _ = measure(UpscaleNetwork::Anime);
+    }
+    remember_auto_network(engine, choice);
+    println!("auto {choice}");
 }
 
 #[cfg(test)]

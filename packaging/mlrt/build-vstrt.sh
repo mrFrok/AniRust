@@ -86,6 +86,13 @@ if [ ! -f vs-mlrt/vstrt/.anirust-ported ]; then
     "$py" "$(native "$root/packaging/mlrt/port-api4.py")" "$(native "$work/vs-mlrt/vstrt")"
     touch vs-mlrt/vstrt/.anirust-ported
 fi
+# TensorRT-RTX compiles an engine's kernels on its first context; the plugin
+# never kept them, so every start paid for it again. This adds the runtime
+# cache TensorRT-RTX 1.x has. See packaging/mlrt/patch-runtime-cache.py.
+if [ ! -f vs-mlrt/vstrt/.anirust-runtime-cache ]; then
+    "$py" "$(native "$root/packaging/mlrt/patch-runtime-cache.py")" "$(native "$work/vs-mlrt/vstrt")"
+    touch vs-mlrt/vstrt/.anirust-runtime-cache
+fi
 
 if [ ! -d trt-rtx ]; then
     case "$trt_rtx_url" in
