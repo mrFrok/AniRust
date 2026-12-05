@@ -48,7 +48,12 @@ pub enum TargetRate {
 
 impl TargetRate {
     /// The rates a menu offers.
-    pub const ALL: [Self; 3] = [Self::Double, Self::Sixty, Self::Display];
+    pub const ALL: [Self; 4] = [
+        Self::Double,
+        Self::Sixty,
+        Self::HundredTwenty,
+        Self::Display,
+    ];
 }
 
 /// Which RIFE network draws the frames.
@@ -385,13 +390,23 @@ impl Backend {
         if let Some(dir) = std::env::var_os(self.runtime_env()) {
             return Some(dir.into());
         }
-        match self {
-            Self::TensorRt => {
-                dirs::data_dir().map(|data| data.join("anirust").join("tensorrt-rtx"))
-            }
-            Self::OpenVino => dirs::data_dir().map(|data| data.join("anirust").join("openvino")),
-            Self::MigraphX => Some(PathBuf::from("/opt/rocm")),
+        self.managed_runtime_dir()
+            .or_else(|| (self == Self::MigraphX).then(|| PathBuf::from("/opt/rocm")))
+    }
+
+    /// Where AniRust can install a vendor archive. An explicit runtime path
+    /// belongs to the user and must never be replaced by the downloader.
+    #[must_use]
+    pub fn managed_runtime_dir(self) -> Option<PathBuf> {
+        if std::env::var_os(self.runtime_env()).is_some() {
+            return None;
         }
+        let name = match self {
+            Self::TensorRt => "tensorrt-rtx",
+            Self::OpenVino => "openvino",
+            Self::MigraphX => return None,
+        };
+        dirs::data_dir().map(|data| data.join("anirust").join(name))
     }
 
     /// Whether `dir` holds this runtime, unpacked as its vendor packs it.
@@ -418,26 +433,81 @@ impl Backend {
         }
     }
 
+    /// Whether `dir` holds the exact runtime build the shipped plugin was
+    /// compiled against. TensorRT-RTX checks that version itself and only
+    /// warns on a mismatch — "continue but fingers crossed" — and a 1.7
+    /// runtime under a 1.3 plugin has hung the filters. Such a runtime is
+    /// treated as unusable rather than tried.
+    #[must_use]
+    pub fn runtime_supported(self, dir: &Path) -> bool {
+        if self != Self::TensorRt {
+            return true;
+        }
+        let Some((supported, _)) = self.runtime_download() else {
+            return true;
+        };
+        let Some(expected) = version_pair(supported) else {
+            return true;
+        };
+        let installed = std::fs::read_to_string(dir.join(".anirust-version"))
+            .ok()
+            .and_then(|version| version_pair(version.trim()))
+            .or_else(|| self.runtime_pair_from_libraries(dir));
+        match installed {
+            Some(installed) => installed == expected,
+            // Nothing to compare: an older install without a marker or a
+            // library name we do not know. Let it through.
+            None => true,
+        }
+    }
+
+    /// The runtime's major.minor from the library the plugin loads, for a
+    /// folder unpacked before the marker existed.
+    fn runtime_pair_from_libraries(self, dir: &Path) -> Option<(u32, u32)> {
+        if cfg!(windows) {
+            return None;
+        }
+        let target = std::fs::read_link(dir.join("lib").join("libtensorrt_rtx.so.1")).ok()?;
+        version_pair(
+            target
+                .file_name()?
+                .to_str()?
+                .strip_prefix("libtensorrt_rtx.so.")?,
+        )
+    }
+
     /// The vendor's archive of the runtime the plugin was built against, for
     /// the player to fetch when asked; `None` where the runtime comes from the
     /// system (ROCm) or has no build for this platform.
     #[must_use]
-    pub fn download_url(self) -> Option<&'static str> {
+    pub fn runtime_download(self) -> Option<(&'static str, &'static str)> {
+        if !cfg!(target_arch = "x86_64") {
+            return None;
+        }
         match (self, cfg!(target_os = "linux"), cfg!(target_os = "windows")) {
-            (Self::TensorRt, true, _) => Some(
+            (Self::TensorRt, true, _) => Some((
+                "1.3.0.35",
                 "https://developer.nvidia.com/downloads/trt/rtx_sdk/secure/1.3/TensorRT-RTX-1.3.0.35-Linux-x86_64-cuda-13.1-Release-external.tar.gz",
-            ),
-            (Self::TensorRt, _, true) => Some(
+            )),
+            (Self::TensorRt, _, true) => Some((
+                "1.6.1.120",
                 "https://developer.nvidia.com/downloads/trt/rtx_sdk/secure/1.6/TensorRT-RTX-1.6.1.120-Windows-amd64-cuda-13.4-Release-external.zip",
-            ),
-            (Self::OpenVino, true, _) => Some(
+            )),
+            (Self::OpenVino, true, _) => Some((
+                "2024.6.0",
                 "https://storage.openvinotoolkit.org/repositories/openvino/packages/2024.6/linux/l_openvino_toolkit_ubuntu24_2024.6.0.17404.4c0f47d2335_x86_64.tgz",
-            ),
-            (Self::OpenVino, _, true) => Some(
+            )),
+            (Self::OpenVino, _, true) => Some((
+                "2024.6.0",
                 "https://storage.openvinotoolkit.org/repositories/openvino/packages/2024.6/windows/w_openvino_toolkit_windows_2024.6.0.17404.4c0f47d2335_x86_64.zip",
-            ),
+            )),
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn download_url(self) -> Option<&'static str> {
+        self.runtime_download().map(|(_, url)| url)
     }
 
     /// The parts of the vendor's archive the runtime needs, by top folder,
@@ -462,6 +532,14 @@ fn openvino_libs(dir: &Path) -> PathBuf {
     } else {
         dir.join("runtime").join("lib").join("intel64")
     }
+}
+
+/// The major.minor of a version, enough to tell 1.3 from 1.7.
+fn version_pair(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
 }
 
 /// The networks vs-mlrt runs, under `models/`.
@@ -520,9 +598,18 @@ impl Mlrt {
     }
 
     fn with_runtime(backend: Backend, dir: PathBuf) -> Option<Self> {
-        let runtime = backend
-            .runtime_dir()
-            .filter(|runtime| backend.is_runtime(runtime))?;
+        let runtime = backend.runtime_dir()?;
+        if !backend.is_runtime(&runtime) {
+            return None;
+        }
+        if !backend.runtime_supported(&runtime) {
+            tracing::warn!(
+                ?backend,
+                dir = %runtime.display(),
+                "the runtime does not match the build the plugin was compiled against; not using it"
+            );
+            return None;
+        }
         Some(Self {
             backend,
             dir,
@@ -1226,6 +1313,38 @@ pub fn mpv_quoted(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_is_read_by_major_and_minor() {
+        assert_eq!(version_pair("1.3.0.35"), Some((1, 3)));
+        assert_eq!(version_pair("1.7.1"), Some((1, 7)));
+        assert_eq!(version_pair("2024.6.0"), Some((2024, 6)));
+        assert_eq!(version_pair("nonsense"), None);
+    }
+
+    #[test]
+    fn a_tensorrt_runtime_from_another_line_is_rejected() {
+        let Some((supported, _)) = Backend::TensorRt.runtime_download() else {
+            return;
+        };
+        let (major, minor) = version_pair(supported).expect("a numeric pin");
+        let dir =
+            std::env::temp_dir().join(format!("anirust-runtime-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+
+        std::fs::write(
+            dir.join(".anirust-version"),
+            format!("{major}.{}.0", minor + 1),
+        )
+        .expect("a marker");
+        assert!(!Backend::TensorRt.runtime_supported(&dir));
+
+        std::fs::write(dir.join(".anirust-version"), supported).expect("the pin");
+        assert!(Backend::TensorRt.runtime_supported(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn vulkan() -> RifeInstall {
         RifeInstall {

@@ -21,6 +21,208 @@ use std::path::{Path, PathBuf};
 use anirust_player::Backend;
 use futures::StreamExt;
 
+fn release_repo(backend: Backend) -> &'static str {
+    match backend {
+        Backend::TensorRt => "NVIDIA/TensorRT-RTX",
+        Backend::OpenVino => "openvinotoolkit/openvino",
+        Backend::MigraphX => "ROCm/AMDMIGraphX",
+    }
+}
+
+pub fn releases_url(backend: Backend) -> String {
+    if backend == Backend::TensorRt {
+        return "https://developer.nvidia.com/tensorrt-rtx".to_owned();
+    }
+    format!(
+        "https://github.com/{}/releases/latest",
+        release_repo(backend)
+    )
+}
+
+#[derive(Default)]
+pub enum VersionCheck {
+    #[default]
+    Idle,
+    Checking,
+    Failed,
+    Latest {
+        version: String,
+        installed: Option<String>,
+        newer: bool,
+        /// The installed runtime is newer than the one the shipped plugin was
+        /// built against (or its version cannot be read): it must not be used.
+        mismatch: bool,
+        /// Whether this copy can install that release without changing its
+        /// plugin: TensorRT-RTX only the pinned build, MIGraphX through the
+        /// package manager. OpenVINO is pinned to the plugin's soname.
+        installable: bool,
+    },
+}
+
+/// A vendor release is informational. TensorRT-RTX is pinned to the build the
+/// shipped vs-mlrt plugin was compiled against — its SDK check warns on any
+/// other version and the plugin is not promised to work with one. OpenVINO is
+/// pinned to the soname the plugin links.
+pub async fn check_version(
+    backend: Backend,
+    http: &reqwest::Client,
+) -> Result<VersionCheck, String> {
+    let (version, _) = match backend {
+        // The plugin and the runtime must be the same build. Asking NVIDIA
+        // for its newest release would offer a runtime this plugin cannot use.
+        Backend::TensorRt => backend
+            .runtime_download()
+            .map(|(version, url)| (version.to_owned(), url.to_owned()))
+            .ok_or("this runtime has no build for this platform")?,
+        _ => latest_release(backend, http).await?,
+    };
+    let latest = version_parts(&version)
+        .ok_or_else(|| format!("unrecognized release version: {version}"))?;
+
+    let installed = if backend == Backend::MigraphX {
+        tokio::task::spawn_blocking(installed_arch_version)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        installed_version(backend)
+    };
+    let newer = installed
+        .as_deref()
+        .and_then(version_parts)
+        .is_some_and(|installed| latest > installed);
+    // The plugin is built against one exact TensorRT-RTX build. A runtime
+    // newer than that may load, but vs-mlrt only warns "fingers crossed" and
+    // can hang, as 1.7.1 under a 1.3 plugin did.
+    let mismatch = backend == Backend::TensorRt
+        && match installed.as_deref().and_then(version_parts) {
+            Some(parts) => parts > latest,
+            None => installed.is_some(),
+        };
+    let installable = can_update(backend);
+    Ok(VersionCheck::Latest {
+        version: version.to_owned(),
+        installed,
+        newer,
+        mismatch,
+        installable,
+    })
+}
+
+/// The runtime this copy has, from the marker the fetch leaves or the pinned
+/// version an older fetch installed. `None` when nothing is installed.
+#[must_use]
+pub fn installed_version(backend: Backend) -> Option<String> {
+    if backend == Backend::MigraphX {
+        return None;
+    }
+    let dir = backend.runtime_dir()?;
+    if !backend.is_runtime(&dir) {
+        return None;
+    }
+    std::fs::read_to_string(dir.join(".anirust-version"))
+        .ok()
+        .map(|version| version.trim().to_owned())
+        .filter(|version| !version.is_empty())
+        .or_else(|| {
+            backend
+                .runtime_download()
+                .map(|(version, _)| version.to_owned())
+        })
+}
+
+/// Whether a newer vendor release can be installed by this copy.
+#[must_use]
+pub fn can_update(backend: Backend) -> bool {
+    match backend {
+        Backend::TensorRt => {
+            backend.managed_runtime_dir().is_some() && backend.runtime_download().is_some()
+        }
+        Backend::OpenVino => false,
+        Backend::MigraphX => can_install_migraphx(),
+    }
+}
+
+async fn latest_release(
+    backend: Backend,
+    http: &reqwest::Client,
+) -> Result<(String, String), String> {
+    let tag = crate::update::latest_tag(http, release_repo(backend)).await?;
+    let version = tag
+        .trim_start_matches("rocm-")
+        .trim_start_matches('v')
+        .to_owned();
+    Ok((version, releases_url(backend)))
+}
+
+fn version_parts(version: &str) -> Option<Vec<u32>> {
+    let mut parts = version
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some(parts)
+}
+
+const PACMAN: &str = "/usr/bin/pacman";
+const SUDO: &str = "/usr/bin/sudo";
+const TERMINALS: &[(&str, &[&str])] = &[
+    ("xdg-terminal-exec", &["--hold", "--"]),
+    ("kitty", &["--hold", "-e"]),
+    ("alacritty", &["--hold", "-e"]),
+    ("konsole", &["--hold", "-e"]),
+    ("foot", &["--hold"]),
+    ("gnome-terminal", &["--"]),
+    ("xterm", &["-hold", "-e"]),
+];
+
+pub const MIGRAPHX_GUIDE: &str =
+    "https://rocm.docs.amd.com/projects/AMDMIGraphX/en/latest/install/install-migraphx.html";
+
+fn has_pacman() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("FLATPAK_ID").is_none()
+        && Path::new(PACMAN).is_file()
+}
+
+fn installed_arch_version() -> Option<String> {
+    if !has_pacman() || std::env::var_os("ROCM_PATH").is_some() {
+        return None;
+    }
+    let result = std::process::Command::new(PACMAN)
+        .args(["-Q", "migraphx"])
+        .output()
+        .ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&result.stdout);
+    let version = line.split_whitespace().nth(1)?.rsplit(':').next()?;
+    Some(version.split('-').next()?.to_owned())
+}
+
+pub fn can_install_migraphx() -> bool {
+    has_pacman() && Path::new(SUDO).is_file() && std::env::var_os("ROCM_PATH").is_none()
+}
+
+/// Lets the package manager show the transaction size and ask for confirmation
+/// in a terminal of its own.
+pub fn open_migraphx_installer() -> Option<std::process::Child> {
+    if !can_install_migraphx() {
+        return None;
+    }
+    TERMINALS.iter().find_map(|(terminal, options)| {
+        std::process::Command::new(terminal)
+            .args(*options)
+            .args([SUDO, PACMAN, "-S", "--needed", "--confirm", "migraphx"])
+            .env_remove("LD_LIBRARY_PATH")
+            .spawn()
+            .ok()
+    })
+}
+
 /// How far a fetch has got, for the line on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -28,19 +230,44 @@ pub enum Progress {
     Unpacking,
 }
 
-/// Fetches and unpacks `backend`'s runtime, reporting along the way.
-/// Answers with the folder it is now in.
+/// Fetches and unpacks the runtime our plugin was built against, reporting
+/// along the way. Answers with the folder it is now in.
 pub async fn fetch(
     http: reqwest::Client,
     backend: Backend,
-    report: impl Fn(Progress) + Send + 'static,
+    report: impl FnMut(Progress) + Send + 'static,
 ) -> Result<PathBuf, String> {
-    let url = backend
-        .download_url()
+    let (version, url) = backend
+        .runtime_download()
         .ok_or("this runtime has no build to fetch for this platform")?;
+    fetch_from(http, backend, version, url, false, report).await
+}
+
+/// Replaces the runtime with the build the shipped plugin was compiled
+/// against. That is what an "update" means here: the plugin owns the ABI, so
+/// the runtime cannot move on its own.
+pub async fn fetch_latest(
+    http: reqwest::Client,
+    backend: Backend,
+    report: impl FnMut(Progress) + Send + 'static,
+) -> Result<PathBuf, String> {
+    let (version, url) = backend
+        .runtime_download()
+        .ok_or("this runtime has no build to fetch for this platform")?;
+    fetch_from(http, backend, version, url, true, report).await
+}
+
+async fn fetch_from(
+    http: reqwest::Client,
+    backend: Backend,
+    version: &str,
+    url: &str,
+    replace: bool,
+    mut report: impl FnMut(Progress) + Send + 'static,
+) -> Result<PathBuf, String> {
     let target = backend
-        .runtime_dir()
-        .ok_or("there is no data folder to put it in")?;
+        .managed_runtime_dir()
+        .ok_or("the runtime directory is not managed by AniRust")?;
     let parent = target.parent().ok_or("the data folder has no parent")?;
     tokio::fs::create_dir_all(parent)
         .await
@@ -50,12 +277,87 @@ pub async fn fetch(
         || "runtime".into(),
         |name| name.to_string_lossy().into_owned(),
     );
+    // Two windows in different AniRust processes can ask for the same
+    // runtime. Keep the staging paths private to whoever holds this lock.
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(format!("{name}.lock")))
+        .map_err(|error| error.to_string())?;
+    lock.try_lock().map_err(|error| error.to_string())?;
+    if !replace && backend.is_runtime(&target) && backend.runtime_supported(&target) {
+        return Ok(target);
+    }
+
     let archive = parent.join(if url.ends_with(".zip") {
         format!("{name}.zip")
+    } else if url.ends_with(".tar.zst") {
+        format!("{name}.tar.zst")
     } else {
         format!("{name}.tar.gz")
     });
 
+    let downloaded = download_archive(&http, url, &archive, &mut report).await;
+    if let Err(error) = downloaded {
+        let _ = tokio::fs::remove_file(&archive).await;
+        return Err(error);
+    }
+
+    report(Progress::Unpacking);
+    let staging = parent.join(format!("{name}.partial"));
+    let unpacked = {
+        let archive = archive.clone();
+        let staging = staging.clone();
+        let keep = backend.kept_parts();
+        tokio::task::spawn_blocking(move || unpack(&archive, &staging, keep))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result)
+    };
+    let _ = tokio::fs::remove_file(&archive).await;
+    if let Err(error) = unpacked {
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        return Err(error);
+    }
+
+    if !backend.is_runtime(&staging) {
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        return Err("the archive did not hold the runtime as expected".to_owned());
+    }
+    tokio::fs::write(staging.join(".anirust-version"), version)
+        .await
+        .map_err(|e| e.to_string())?;
+    if tokio::fs::metadata(&target).await.is_ok() {
+        tokio::fs::remove_dir_all(&target)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    tokio::fs::rename(&staging, &target)
+        .await
+        .map_err(|e| e.to_string())?;
+    tracing::info!(?backend, version, dir = %target.display(), "runtime installed");
+    // Engines built by an older TensorRT-RTX are not promised to load under
+    // a newer one. Clearing the cache makes the first frame rebuild instead.
+    if replace && backend == Backend::TensorRt {
+        let engines = anirust_player::frames::engines_dir();
+        match std::fs::remove_dir_all(&engines) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%error, dir = %engines.display(), "the engine cache was not cleared")
+            }
+        }
+    }
+    Ok(target)
+}
+
+async fn download_archive(
+    http: &reqwest::Client,
+    url: &str,
+    archive: &Path,
+    report: &mut impl FnMut(Progress),
+) -> Result<(), String> {
     // NVIDIA's link answers with a redirect to its download host; reqwest
     // follows it. No short timeout on the whole: it is a large file.
     let response = http
@@ -66,7 +368,7 @@ pub async fn fetch(
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| e.to_string())?;
     let total = response.content_length();
-    let mut file = tokio::fs::File::create(&archive)
+    let mut file = tokio::fs::File::create(archive)
         .await
         .map_err(|e| e.to_string())?;
     let mut done = 0u64;
@@ -81,36 +383,7 @@ pub async fn fetch(
     }
     tokio::io::AsyncWriteExt::flush(&mut file)
         .await
-        .map_err(|e| e.to_string())?;
-    drop(file);
-
-    report(Progress::Unpacking);
-    let staging = parent.join(format!("{name}.partial"));
-    let unpacked = {
-        let archive = archive.clone();
-        let staging = staging.clone();
-        let keep = backend.kept_parts();
-        tokio::task::spawn_blocking(move || unpack(&archive, &staging, keep))
-            .await
-            .map_err(|e| e.to_string())?
-    };
-    let _ = tokio::fs::remove_file(&archive).await;
-    unpacked?;
-
-    if !backend.is_runtime(&staging) {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err("the archive did not hold the runtime as expected".to_owned());
-    }
-    if tokio::fs::metadata(&target).await.is_ok() {
-        tokio::fs::remove_dir_all(&target)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    tokio::fs::rename(&staging, &target)
-        .await
-        .map_err(|e| e.to_string())?;
-    tracing::info!(?backend, dir = %target.display(), "runtime installed");
-    Ok(target)
+        .map_err(|e| e.to_string())
 }
 
 /// Fetches the light upscaling network from its author's release, takes it
@@ -243,7 +516,12 @@ fn unpack(archive: &Path, into: &Path, keep: &[&str]) -> Result<(), String> {
             std::fs::write(&out, bytes).map_err(|e| e.to_string())?;
         }
     } else {
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let reader: Box<dyn Read> = if archive.extension().is_some_and(|ext| ext == "zst") {
+            Box::new(zstd::stream::read::Decoder::new(file).map_err(|e| e.to_string())?)
+        } else {
+            Box::new(flate2::read::GzDecoder::new(file))
+        };
+        let mut tar = tar::Archive::new(reader);
         tar.set_preserve_permissions(true);
         for entry in tar.entries().map_err(|e| e.to_string())? {
             let mut entry = entry.map_err(|e| e.to_string())?;
@@ -284,6 +562,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vendor_versions_are_compared_numerically_with_optional_zero_segments() {
+        assert!(version_parts("1.10.0.15") > version_parts("1.9.9.99"));
+        assert_eq!(version_parts("10.2.0"), version_parts("10.2"));
+        assert_eq!(version_parts("2026.5.0-rc1"), None);
+    }
+
+    /// The runtime the downloader installs and the SDK the plugin is built
+    /// against have to be the same build: the plugin warns about any other
+    /// version and is not promised to work with it.
+    #[test]
+    fn the_runtime_pin_matches_the_plugin_build() {
+        let script = include_str!("../../packaging/mlrt/build-vstrt.sh");
+        let (version, url) = Backend::TensorRt
+            .runtime_download()
+            .expect("TensorRT-RTX has a build for this platform");
+        assert!(
+            url.contains(&format!("TensorRT-RTX-{version}-")),
+            "the pinned runtime {version} is not the SDK build-vstrt.sh compiles against"
+        );
+        assert!(
+            script.contains(&format!("TensorRT-RTX-{version}-")),
+            "build-vstrt.sh and the runtime pin disagree about {version}"
+        );
+    }
+
+    #[test]
     fn the_archive_top_folder_is_dropped() {
         assert_eq!(
             without_top(Path::new("TensorRT-RTX-1.3.0.35/lib/libtensorrt_rtx.so.1")),
@@ -291,6 +595,43 @@ mod tests {
         );
         assert_eq!(without_top(Path::new("TensorRT-RTX-1.3.0.35/")), None);
         assert_eq!(without_top(Path::new("top/../../etc/passwd")), None);
+    }
+
+    /// TensorRT-RTX 1.5 and newer are zstd-compressed tarballs.
+    #[test]
+    fn a_zstd_tarball_unpacks_too() {
+        let dir = std::env::temp_dir().join(format!("anirust-trt-zst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let archive = dir.join("t.tar.zst");
+        {
+            let file = std::fs::File::create(&archive).expect("archive");
+            let encoder = zstd::stream::write::Encoder::new(file, 0)
+                .expect("zstd")
+                .auto_finish();
+            let mut builder = tar::Builder::new(encoder);
+            for (path, body) in [
+                ("TensorRT-RTX-1.7/lib/libtensorrt_rtx.so.1", "lib"),
+                ("TensorRT-RTX-1.7/bin/tensorrt_rtx", "bin"),
+                ("TensorRT-RTX-1.7/samples/readme", "skip"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, body.as_bytes())
+                    .expect("an entry");
+            }
+            // AutoFinishEncoder finishes the zstd stream when dropped.
+            drop(builder.into_inner().expect("tar"));
+        }
+        let into = dir.join("out");
+        unpack(&archive, &into, Backend::TensorRt.kept_parts()).expect("unpacked");
+        assert!(into.join("lib/libtensorrt_rtx.so.1").is_file());
+        assert!(Backend::TensorRt.is_runtime(&into));
+        assert!(!into.join("samples").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A small tar.gz shaped like NVIDIA's unpacks into lib/ and bin/ only.

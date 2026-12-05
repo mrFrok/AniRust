@@ -227,6 +227,94 @@ impl Missing {
     }
 }
 
+/// A GPU ROCm has no kernels for, and the target AniRust reports instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RocmCompat {
+    /// The card's own target, as ROCm names it: `gfx1032`.
+    pub gfx: String,
+    /// What the runtime is told to report: `10.3.0`.
+    pub reported: &'static str,
+}
+
+/// Points ROCm at the supported sibling of an unsupported RDNA 2 card.
+///
+/// gfx1031, gfx1032, gfx1033, gfx1034, gfx1035 and gfx1036 are the Navi 22,
+/// 23, 24 and RDNA 2 APU targets. ROCm ships no kernels for them, but their
+/// instruction set is gfx1030's, so the runtime can load gfx1030 code when
+/// told the card is one. Only every AMD GPU being such a sibling qualifies:
+/// a supported card beside an unsupported one must keep its own target.
+///
+/// Called once, before any thread that reads the environment and before
+/// mpv/VapourSynth starts, so the variable reaches `migraphx-driver` too.
+/// A value the viewer set is theirs and is left alone.
+pub fn apply_rocm_compat() -> Option<RocmCompat> {
+    static COMPAT: OnceLock<Option<RocmCompat>> = OnceLock::new();
+    COMPAT
+        .get_or_init(|| {
+            if std::env::var_os("HSA_OVERRIDE_GFX_VERSION").is_some() {
+                return None;
+            }
+            let targets = amd_gfx_targets()?;
+            let reported = rocm_compat_for(&targets)?;
+            // SAFETY: `main` calls this before it starts any thread, and
+            // before mpv, VapourSynth or HIP can read the environment.
+            unsafe { std::env::set_var("HSA_OVERRIDE_GFX_VERSION", reported) };
+            Some(RocmCompat {
+                gfx: gfx_name(*targets.first()?),
+                reported,
+            })
+        })
+        .clone()
+}
+
+/// The gfx targets the kernel reports, from KFD's topology.
+#[cfg(target_os = "linux")]
+fn amd_gfx_targets() -> Option<Vec<(u32, u32, u32)>> {
+    let nodes = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?;
+    let mut targets = Vec::new();
+    for node in nodes.flatten() {
+        let Ok(properties) = std::fs::read_to_string(node.path().join("properties")) else {
+            continue;
+        };
+        for line in properties.lines() {
+            let Some(value) = line.strip_prefix("gfx_target_version ") else {
+                continue;
+            };
+            let Ok(value) = value.trim().parse::<u32>() else {
+                continue;
+            };
+            if value > 0 {
+                targets.push(decode_gfx_target_version(value));
+            }
+        }
+    }
+    (!targets.is_empty()).then_some(targets)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn amd_gfx_targets() -> Option<Vec<(u32, u32, u32)>> {
+    None
+}
+
+/// KFD writes the target as `major * 10000 + minor * 100 + stepping`.
+fn decode_gfx_target_version(value: u32) -> (u32, u32, u32) {
+    (value / 10_000, (value / 100) % 100, value % 100)
+}
+
+fn gfx_name((major, minor, stepping): (u32, u32, u32)) -> String {
+    format!("gfx{major}{minor}{stepping}")
+}
+
+fn rocm_compat_for(targets: &[(u32, u32, u32)]) -> Option<&'static str> {
+    let all_rdna2 = targets
+        .iter()
+        .all(|&(major, minor, _)| major == 10 && minor == 3);
+    let any_unsupported = targets
+        .iter()
+        .any(|&(major, minor, stepping)| major == 10 && minor == 3 && stepping != 0);
+    (all_rdna2 && any_unsupported).then_some("10.3.0")
+}
+
 /// The VA-API driver this machine's GPU lacks for hardware decoding, if any.
 pub fn missing_vaapi_driver() -> Option<Missing> {
     static MISSING: OnceLock<Option<Missing>> = OnceLock::new();
@@ -318,6 +406,24 @@ mod tests {
             vaapi_driver_missing(&[AMD], |file| file == "radeonsi_drv_video.so"),
             None
         );
+    }
+
+    #[test]
+    fn kfd_target_versions_decode_to_gfx_targets() {
+        assert_eq!(decode_gfx_target_version(100_302), (10, 3, 2));
+        assert_eq!(decode_gfx_target_version(110_000), (11, 0, 0));
+        assert_eq!(gfx_name((10, 3, 2)), "gfx1032");
+        assert_eq!(gfx_name((11, 0, 0)), "gfx1100");
+    }
+
+    #[test]
+    fn only_rdna2_siblings_without_kernels_get_the_compatibility_target() {
+        assert_eq!(rocm_compat_for(&[(10, 3, 2)]), Some("10.3.0"));
+        assert_eq!(rocm_compat_for(&[(10, 3, 1), (10, 3, 4)]), Some("10.3.0"));
+        assert_eq!(rocm_compat_for(&[(10, 3, 0)]), None);
+        assert_eq!(rocm_compat_for(&[(10, 3, 2), (11, 0, 2)]), None);
+        assert_eq!(rocm_compat_for(&[(11, 0, 0)]), None);
+        assert_eq!(rocm_compat_for(&[]), None);
     }
 
     #[test]

@@ -17,12 +17,16 @@ anirust-api.workspace = true
 anirust-download.workspace = true
 anirust-extract.workspace = true
 anirust-player.workspace = true
+anirust-torrent.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
 # Unpacking NVIDIA's TensorRT-RTX when the person watching fetches it: a
 # .tar.gz on Linux, a .zip on Windows.
 flate2 = "1"
 tar = "0.4"
+# TensorRT-RTX 1.5 and newer ship the runtime as .tar.zst; 1.4 and older as
+# .tar.gz, which flate2 reads.
+zstd = "0.13"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 # The light upscaling network comes out of AnimeJaNai's 7z overlay, which
 # uses BCJ2; the crate's `util` feature unpacks it.
@@ -49,6 +53,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 libloading = "0.9"
 # Where playback positions are kept, and how the file is written.
 dirs.workspace = true
+tempfile = "3"
+url.workspace = true
 # The system's language, which Windows and the Finder do not put in LANG.
 sys-locale = "0.3"
 # The session token belongs in the platform's secret store, not beside the
@@ -76,6 +82,11 @@ slint = { version = "1.19.1", default-features = false, features = [
 ] }
 raw-window-handle = "0.6"
 qrcode = { version = "0.14", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# Signals and, on Linux, asking the kernel to take the managed TorrServer
+# down if AniRust dies without getting to stop it.
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Share winit's libwayland connection because Wayland objects are connection-local.

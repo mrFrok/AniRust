@@ -103,10 +103,7 @@ struct ApiAsset {
 
 /// The latest release, as GitHub's API answers for it.
 fn parse_release(json: &str) -> Result<Release, String> {
-    let release: ApiRelease = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    if release.draft || release.prerelease {
-        return Err("the latest release is not a final one".to_owned());
-    }
+    let release = parse_final_release(json)?;
     let version = Version::parse(&release.tag_name)
         .ok_or_else(|| format!("{} is not a version", release.tag_name))?;
     Ok(Release {
@@ -123,26 +120,42 @@ fn parse_release(json: &str) -> Result<Release, String> {
     })
 }
 
+fn parse_final_release(json: &str) -> Result<ApiRelease, String> {
+    let release: ApiRelease = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if release.draft || release.prerelease {
+        return Err("the latest release is not a final one".to_owned());
+    }
+    Ok(release)
+}
+
 /// Asks GitHub for the latest release.
 pub async fn latest(http: reqwest::Client) -> Result<Release, String> {
-    let body = http
-        .get(format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
-        ))
-        // GitHub's API turns away requests that do not say who they are.
-        .header(
-            reqwest::header::USER_AGENT,
-            concat!("AniRust/", env!("CARGO_PKG_VERSION")),
-        )
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
-    parse_release(&body)
+    parse_release(&latest_release_json(&http, REPO).await?)
+}
+
+pub(crate) async fn latest_tag(http: &reqwest::Client, repo: &str) -> Result<String, String> {
+    let body = latest_release_json(http, repo).await?;
+    Ok(parse_final_release(&body)?.tag_name)
+}
+
+async fn latest_release_json(http: &reqwest::Client, repo: &str) -> Result<String, String> {
+    http.get(format!(
+        "https://api.github.com/repos/{repo}/releases/latest"
+    ))
+    // GitHub's API turns away requests that do not say who they are.
+    .header(
+        reqwest::header::USER_AGENT,
+        concat!("AniRust/", env!("CARGO_PKG_VERSION")),
+    )
+    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+    .timeout(Duration::from_secs(15))
+    .send()
+    .await
+    .and_then(reqwest::Response::error_for_status)
+    .map_err(|e| e.to_string())?
+    .text()
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// How this copy of the program was installed, which decides whether and
@@ -526,6 +539,23 @@ fn replace_app_from_dmg(dmg: &Path, app: &Path) -> Result<(), String> {
 pub fn launch(launch: &Launch) -> std::io::Result<()> {
     std::process::Command::new(&launch.program)
         .args(&launch.args)
+        .spawn()
+        .map(drop)
+}
+
+/// Starts this program again through whatever started it: an AppImage, the
+/// archive's launcher, or the executable itself. An engine update lands in
+/// the data folder, so it takes a new process to pick it up.
+pub fn relaunch() -> std::io::Result<()> {
+    let program = ["APPIMAGE", "ANIRUST_LAUNCHER"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or_else(|| std::io::Error::other("no path to the program"))?;
+    std::process::Command::new(program)
+        .args(std::env::args_os().skip(1))
         .spawn()
         .map(drop)
 }

@@ -76,6 +76,7 @@ export component PlayerPage inherits Rectangle {
     /// One of: idle, loading, buffering, playing, paused, ended.
     in property <string> state: "idle";
     in property <string> quality-label: "—";
+    in property <string> source-label;
     in property <string> decoder-label: "HW";
     in property <string> speed-label: "1x";
     /// Index into the upscale modes: 0 off, 1–6 Anime4K's A, B, C, A+A, B+B,
@@ -171,10 +172,8 @@ export component PlayerPage inherits Rectangle {
     in property <[int]> engine-choices: [0];
     /// The one that suits this machine's GPU.
     in property <int> recommended-engine: 0;
-    /// Whether the chosen engine's vendor runtime is there, and whether the
-    /// player can fetch it when it is not.
+    /// Whether the chosen engine's vendor runtime is there.
     in property <bool> engine-ready: false;
-    in property <bool> engine-fetchable: false;
     /// What fetching it is doing; empty when nothing.
     in property <string> runtime-fetch;
     in property <bool> neural-upscale: false;
@@ -182,7 +181,7 @@ export component PlayerPage inherits Rectangle {
     /// 2 automatic.
     in property <int> upscale-network: 0;
     callback set-neural-engine(int);
-    callback fetch-runtime(bool);
+    callback open-runtime-setup();
     callback toggle-neural-upscale();
     callback set-upscale-network(int);
     /// Lowering the load by itself when frames drop.
@@ -454,11 +453,26 @@ export component PlayerPage inherits Rectangle {
                 }
             }
 
-            if root.has-video && root.quality-label != "" && root.quality-label != "—": Text {
-                text: root.quality-label;
-                color: #FFFFFFD9;
-                font-size: Typography.label-medium-size;
-                vertical-alignment: center;
+            if root.has-video: VerticalLayout {
+                spacing: 1px;
+                alignment: center;
+
+                if root.source-label != "": Text {
+                    text: root.source-label;
+                    accessible-label: Tr.playback-source + ": " + root.source-label;
+                    color: #FFFFFF;
+                    font-size: Typography.label-medium-size;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    min-width: 0px;
+                }
+
+                if root.quality-label != "" && root.quality-label != "—": Text {
+                    text: root.quality-label;
+                    color: #FFFFFFD9;
+                    font-size: Typography.label-medium-size;
+                    horizontal-alignment: right;
+                }
             }
         }
     }
@@ -829,17 +843,18 @@ export component PlayerPage inherits Rectangle {
                             }
 
 
-                            if root.frames-available: HorizontalLayout {
+                            if root.frames-available: FlexboxLayout {
                                 spacing: Spacing.small;
+                                flex-wrap: wrap;
                                 alignment: start;
 
                                 // Half the screen's rate is where keeping up steps
                                 // down to; it shows on the screen-rate chip.
-                                for name[index] in [Tr.off, "×2", "60", root.display-fps <= 0 ? Tr.frame-rate-display
-                                        : root.frame-rate == 4 ? Tr.frame-rate-display + " · " + floor(root.display-fps / 2)
+                                for name[index] in [Tr.off, "×2", "60", "120", root.display-fps <= 0 ? Tr.frame-rate-display
+                                        : root.frame-rate == 5 ? Tr.frame-rate-display + " · " + floor(root.display-fps / 2)
                                         : Tr.frame-rate-display + " · " + root.display-fps]: SettingChip {
                                     label: name;
-                                    selected: root.frame-rate == index || (index == 3 && root.frame-rate == 4);
+                                    selected: root.frame-rate == index || (index == 4 && root.frame-rate == 5);
                                     clicked => { root.set-frame-rate(index); }
                                 }
                             }
@@ -992,16 +1007,11 @@ export component PlayerPage inherits Rectangle {
                                 }
                             }
 
-                            // A vendor's runtime is the vendor's: fetched from the
-                            // vendor, on the person's say-so, and said to be so —
-                            // or, for ROCm, installed from the distribution.
                             if root.neural-engine != 0 && !root.engine-ready: VerticalLayout {
                                 spacing: Spacing.small;
 
                                 Text {
-                                    text: root.neural-engine == 1 ? Tr.tensorrt-needed
-                                        : root.neural-engine == 2 ? Tr.openvino-needed
-                                        : Tr.migraphx-needed;
+                                    text: Tr.runtime-missing;
                                     color: #FFFFFF8C;
                                     font-size: Typography.body-medium-size;
                                     wrap: word-wrap;
@@ -1012,9 +1022,8 @@ export component PlayerPage inherits Rectangle {
                                     alignment: start;
 
                                     if root.runtime-fetch == "": SettingChip {
-                                        label: !root.engine-fetchable ? Tr.neural-check-runtime
-                                            : root.neural-engine == 1 ? Tr.tensorrt-fetch : Tr.openvino-fetch;
-                                        clicked => { root.fetch-runtime(false); }
+                                        label: Tr.neural-runtime-required;
+                                        clicked => { root.open-runtime-setup(); }
                                     }
 
                                     if root.runtime-fetch != "": Text {

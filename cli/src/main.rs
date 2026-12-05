@@ -274,6 +274,8 @@ enum Generate {
     Double,
     #[value(name = "60")]
     Sixty,
+    #[value(name = "120")]
+    HundredTwenty,
     Display,
 }
 
@@ -629,6 +631,7 @@ async fn run(client: &Client, cli: &Cli, lang: Lang) -> Result<()> {
                 rate: match rate {
                     Generate::Double => TargetRate::Double,
                     Generate::Sixty => TargetRate::Sixty,
+                    Generate::HundredTwenty => TargetRate::HundredTwenty,
                     Generate::Display => TargetRate::Display,
                 },
                 model: match rife {

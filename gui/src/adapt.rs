@@ -30,7 +30,7 @@ const SETTLE: Duration = Duration::from_secs(4);
 pub struct Load {
     pub upscale_mode: usize,
     pub upscale_quality: usize,
-    /// 0 off, then ×2, 60, the screen's rate, half the screen's rate.
+    /// 0 off, then ×2, 60, 120, the screen's rate, half the screen's rate.
     pub frame_rate: usize,
     /// 0 fast, 1 quality.
     pub rife_model: usize,
@@ -45,8 +45,9 @@ pub struct Load {
 /// The frame rates of [`Load::frame_rate`].
 pub const RATE_DOUBLE: usize = 1;
 pub const RATE_SIXTY: usize = 2;
-pub const RATE_DISPLAY: usize = 3;
-pub const RATE_HALF_DISPLAY: usize = 4;
+pub const RATE_120: usize = 3;
+pub const RATE_DISPLAY: usize = 4;
+pub const RATE_HALF_DISPLAY: usize = 5;
 
 /// One step down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +59,9 @@ pub enum Step {
     FastRife,
     /// Anime4K one quality lower.
     LowerUpscale,
-    /// Fewer generated frames: the screen's rate to half of it when that is
-    /// still 60 or more, otherwise to 60; half the screen's to 60; 60 to ×2.
+    /// Fewer generated frames: 120 to 60; the screen's rate to half of it
+    /// when that is still 60 or more, otherwise to 60; half the screen's to
+    /// 60; 60 to ×2.
     LowerFrameRate,
     FramesOff,
     /// Neural upscaling off: the heaviest thing a frame goes through.
@@ -299,6 +301,16 @@ mod tests {
         );
         let half = load.after(Step::LowerFrameRate);
         assert_eq!(half.after(Step::LowerFrameRate).frame_rate, RATE_SIXTY);
+    }
+
+    #[test]
+    fn a_hundred_and_twenty_comes_down_to_sixty() {
+        let load = Load {
+            frame_rate: RATE_120,
+            display_hz: 180,
+            ..heaviest()
+        };
+        assert_eq!(load.after(Step::LowerFrameRate).frame_rate, RATE_SIXTY);
     }
 
     #[test]

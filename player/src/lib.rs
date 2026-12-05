@@ -317,6 +317,8 @@ pub struct MediaSource {
     pub headers: BTreeMap<String, String>,
     /// Where to resume from.
     pub start_at: Option<Duration>,
+    /// Leave audio and subtitles off until the caller selects matching tracks.
+    pub manual_tracks: bool,
 }
 
 impl MediaSource {
@@ -516,7 +518,19 @@ impl Player {
             None => self.mpv.set_property("start", "none")?,
         }
 
-        self.mpv.command("loadfile", &[&source.url, "replace"])?;
+        if source.manual_tracks {
+            let options = "aid=no,sid=no";
+            self.mpv
+                .command("loadfile", &[&source.url, "replace", "-1", options])
+                .or_else(|_| {
+                    // Before mpv 0.38, the options immediately follow the
+                    // mode because there is no playlist insertion index.
+                    self.mpv
+                        .command("loadfile", &[&source.url, "replace", options])
+                })?;
+        } else {
+            self.mpv.command("loadfile", &[&source.url, "replace"])?;
+        }
         Ok(())
     }
 

@@ -19,6 +19,8 @@
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
+use libmpv2::events::Event;
+
 use crate::{PlaybackState, Player, Result, TrackKind};
 
 /// A change waiting for mpv.
@@ -31,6 +33,9 @@ pub struct Status {
     pub loaded: bool,
     /// Failed file loads observed by the background reader.
     pub load_failures: u64,
+    /// Successful `FileLoaded` events, even for consecutive opens of the same URL.
+    pub file_loads: u64,
+    pub path: Option<String>,
     pub state: PlaybackState,
     pub position: Option<Duration>,
     pub duration: Option<Duration>,
@@ -82,15 +87,21 @@ impl Player {
                     .name("anirust-mpv-status".into())
                     .spawn(move || {
                         let mut load_failures = 0_u64;
+                        let mut file_loads = 0_u64;
                         loop {
                             while let Some(event) = self.mpv.wait_event(0.0) {
-                                // libmpv2 returns a failed end-file event as Err.
-                                if event.is_err() {
-                                    load_failures = load_failures.wrapping_add(1);
+                                match event {
+                                    Ok(Event::FileLoaded) => {
+                                        file_loads = file_loads.wrapping_add(1)
+                                    }
+                                    // libmpv2 returns a failed end-file event as Err.
+                                    Err(_) => load_failures = load_failures.wrapping_add(1),
+                                    _ => {}
                                 }
                             }
                             let mut status = self.read_status();
                             status.load_failures = load_failures;
+                            status.file_loads = file_loads;
                             *self.lock_status() = status;
                             std::thread::sleep(every);
                         }
@@ -151,6 +162,8 @@ impl Player {
         Status {
             loaded: true,
             load_failures: 0,
+            file_loads: 0,
+            path: self.mpv.get_property("path").ok(),
             state: self.state(),
             position,
             duration: self.duration(),
@@ -221,5 +234,32 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(player.status().load_failures, 1);
+    }
+
+    #[test]
+    fn a_manual_track_source_loads_without_auto_selecting_audio() {
+        let player: &'static Player = Box::leak(Box::new(
+            Player::new(&PlayerConfig::headless()).expect("libmpv starts"),
+        ));
+        player.mpv().set_property("ao", "null").unwrap();
+        player.start_background(Duration::from_millis(20));
+        let url = "av://lavfi:testsrc2=size=128x72:rate=5[out0];sine[out1]";
+        let mut source = crate::MediaSource::new(url);
+        source.manual_tracks = true;
+        player.later("open test source", move |player| player.open(&source));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while player.status().file_loads == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = player.status();
+        assert_eq!(status.file_loads, 1);
+        assert_eq!(status.path.as_deref(), Some(url));
+        assert!(status.audio_track.is_none());
+        let audio = player.tracks_of(TrackKind::Audio);
+        assert_eq!(audio.len(), 1);
+        player.set_audio_track(Some(audio[0].id)).unwrap();
+        assert_eq!(player.current_track(TrackKind::Audio), Some(audio[0].id));
+        player.stop().unwrap();
     }
 }

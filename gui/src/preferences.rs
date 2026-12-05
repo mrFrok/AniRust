@@ -174,6 +174,14 @@ pub struct Preferences {
     enhance_profile: usize,
     /// The interface's size, as a place in [`UI_SCALES`].
     pub ui_scale: usize,
+    /// FNV-1a of `Engine:version` for the engine update the viewer put
+    /// away; 0 until one is dismissed.
+    pub dismissed_engine_update: u64,
+    /// Bumped when a stored menu position gains an entry before another.
+    /// Version 1 put 120 fps before the display rate; files without it are
+    /// read as version 0 and moved along by [`Preferences::migrate`].
+    #[serde(default)]
+    pub version: u32,
 }
 
 /// The interface's sizes, S to XL, as multiples of the screen's own scale.
@@ -200,6 +208,8 @@ impl Default for Preferences {
             machine_tested: false,
             enhance_profile: 2,
             ui_scale: 1,
+            dismissed_engine_update: 0,
+            version: 1,
         }
     }
 }
@@ -248,7 +258,7 @@ pub struct PlayerPreferences {
     pub ass_override: bool,
     /// Position in the colour preset menu.
     pub picture: usize,
-    /// Frame generation: 0 off, then ×2, 60, the screen's rate.
+    /// Frame generation: 0 off, then ×2, 60, 120, the screen's rate.
     pub frame_rate: usize,
     /// Which RIFE network: 0 fast, 1 quality.
     pub rife_model: usize,
@@ -322,7 +332,7 @@ impl Preferences {
             return Self::default();
         };
 
-        match std::fs::read_to_string(&path) {
+        let mut preferences = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
                 tracing::warn!(%error, path = %path.display(), "ignoring unreadable preferences");
                 Self::default()
@@ -332,7 +342,24 @@ impl Preferences {
                 tracing::warn!(%error, path = %path.display(), "could not read the preferences");
                 Self::default()
             }
+        };
+        preferences.migrate();
+        preferences
+    }
+
+    /// Moves positions a newer menu put an entry in front of.
+    fn migrate(&mut self) {
+        if self.version >= 1 {
+            return;
         }
+        // Before 120 fps, 3 was the display rate and 4 half of it; both
+        // moved one place along.
+        self.player.frame_rate = match self.player.frame_rate {
+            3 => 4,
+            4 => 5,
+            rate => rate,
+        };
+        self.version = 1;
     }
 
     /// Writes them out.
@@ -454,6 +481,26 @@ mod tests {
             let read: Preferences = serde_json::from_str(&written).unwrap();
             assert_eq!(read.enhancement_profile(), profile);
         }
+    }
+
+    #[test]
+    fn an_old_display_rate_moves_past_the_new_hundred_and_twenty() {
+        for (old, new) in [(2, 2), (3, 4), (4, 5), (5, 5)] {
+            let mut prefs: Preferences =
+                serde_json::from_str(&format!(r#"{{"player":{{"frame_rate":{old}}}}}"#)).unwrap();
+            assert_eq!(prefs.version, 0);
+            prefs.migrate();
+            assert_eq!(prefs.player.frame_rate, new);
+            assert_eq!(prefs.version, 1);
+        }
+        // A file the current version wrote is left alone: 3 now means 120.
+        let mut current = Preferences {
+            version: 1,
+            ..Preferences::default()
+        };
+        current.player.frame_rate = 3;
+        current.migrate();
+        assert_eq!(current.player.frame_rate, 3);
     }
 
     #[test]

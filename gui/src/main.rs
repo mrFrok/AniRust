@@ -42,6 +42,8 @@ mod session;
 mod settings;
 mod standing;
 mod tasks;
+mod torrents;
+mod torrserver_manage;
 mod update;
 mod video;
 #[cfg(target_os = "linux")]
@@ -49,7 +51,8 @@ mod window_glass;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use slint::ComponentHandle;
@@ -78,6 +81,10 @@ const SETTINGS_DESTINATION: i32 = 6;
 const PROFILE_DESTINATION: i32 = 4;
 
 fn main() -> Result<()> {
+    // Before anything starts a thread or a player: a card ROCm has no
+    // kernels for is reported as its supported sibling, and the variable
+    // must reach the VapourSynth process and `migraphx-driver`.
+    let rocm_compat = gpus::apply_rocm_compat();
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if first.as_deref() == Some("--version") {
@@ -117,6 +124,14 @@ fn main() -> Result<()> {
         .with_ansi(cfg!(not(all(windows, not(debug_assertions)))))
         .init();
 
+    if let Some(compat) = &rocm_compat {
+        tracing::info!(
+            gfx = %compat.gfx,
+            reported = compat.reported,
+            "ROCm compatibility mode for an unsupported RDNA 2 card"
+        );
+    }
+
     let opening = release_id_from_args()?;
     tasks::init()?;
     relay::start();
@@ -124,6 +139,9 @@ fn main() -> Result<()> {
     desktop::identify();
     let window = MainWindow::new().context("creating the window")?;
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
+    if let Some(compat) = &rocm_compat {
+        window.set_runtime_compat(compat.gfx.as_str().into());
+    }
     window.on_open_link(|url| release::open_in_browser(&url));
     let prefs = Rc::new(Cell::new(preferences::Preferences::load()));
     let settings = Rc::new(Settings::from_preferences(prefs.get().player.in_force()));
@@ -145,11 +163,13 @@ fn main() -> Result<()> {
         .context("attaching video to the window")?;
 
     let http = reqwest_client();
+    let torrents = Rc::new(RefCell::new(torrents::Settings::load(&http)));
     let account = Rc::new(RefCell::new(Session::default()));
     let app = Rc::new(App {
         client: Rc::new(api_client().context("creating the API client")?),
         registry: Rc::new(Registry::new(http.clone())),
         http,
+        torrents,
         bridge,
         release: Rc::new(RefCell::new(ReleaseState::new(Rc::new(RefCell::new(
             progress::Store::load(),
@@ -174,6 +194,8 @@ fn main() -> Result<()> {
         })),
         account,
         playing: Rc::new(RefCell::new(None)),
+        play_generation: Cell::new(0),
+        torrent_start: RefCell::new(None),
         settings,
         prefs: Rc::clone(&prefs),
         presence,
@@ -183,6 +205,7 @@ fn main() -> Result<()> {
     wire_home(&window, &app);
     wire_collections(&window, &app);
     wire_settings(&window, &app);
+    torrents::wire(&window, &app.torrents, &app.http);
     wire_reports(&window, &app);
     wire_editor(&window, &app);
     wire_channel_admin(&window, &app);
@@ -219,8 +242,9 @@ fn main() -> Result<()> {
     let _bell = notifications::start_polling(&window, &app.client);
     let _updates = update::wire(&window, app.http.clone(), &app.prefs);
 
-    window.run().context("running the event loop")?;
-    Ok(())
+    let result = window.run();
+    app.torrents.borrow_mut().shutdown();
+    result.context("running the event loop")
 }
 
 /// Everything the screens share.
@@ -231,6 +255,7 @@ fn main() -> Result<()> {
 struct App {
     client: Rc<Client>,
     http: reqwest::Client,
+    torrents: Rc<RefCell<torrents::Settings>>,
     registry: Rc<Registry>,
     bridge: Rc<VideoBridge>,
     release: Rc<RefCell<ReleaseState>>,
@@ -253,6 +278,8 @@ struct App {
     /// The stream currently loaded, so the quality menu and the skip button
     /// act on what is playing rather than on what was resolved first.
     playing: Playing,
+    play_generation: Cell<u64>,
+    torrent_start: RefCell<Option<TorrentStart>>,
     settings: Rc<Settings>,
     /// What is kept between runs, written whenever it changes.
     prefs: Rc<Cell<preferences::Preferences>>,
@@ -307,7 +334,69 @@ fn player_config() -> PlayerConfig {
 
 /// The stream currently loaded, kept so the quality menu and the skip button
 /// can act on what is playing rather than on what was resolved first.
-type Playing = Rc<RefCell<Option<ResolvedStream>>>;
+type Playing = Rc<RefCell<Option<ActiveStream>>>;
+
+struct ActiveStream {
+    stream: ResolvedStream,
+    source: String,
+    torrent: Option<TorrentTracks>,
+}
+
+struct TorrentTracks {
+    quality: String,
+    /// Keep a downloaded subtitle alive while mpv has the episode open.
+    tracks: Arc<torrents::Tracks>,
+}
+
+struct TorrentStart {
+    url: String,
+    fallback: Option<WebStream>,
+    resume: Option<Duration>,
+    /// Recorded once when the chosen tracks are applied. `None` for a switch
+    /// from an ordinary stream that already recorded this episode.
+    history: Option<HistoryEntry>,
+    file_loads: u64,
+    load_failures: u64,
+    opened_at: Instant,
+    applying_tracks: bool,
+    /// The viewer had paused the ordinary stream when this switch started.
+    /// Pause again only after the file and its tracks are ready; pausing the
+    /// open before mpv has read anything can leave the torrent unloaded.
+    pause_after_load: bool,
+}
+
+struct HistoryEntry {
+    release_id: i64,
+    source_id: Option<i64>,
+    position: i32,
+}
+
+impl App {
+    fn invalidate_play(&self, window: &MainWindow) -> u64 {
+        let generation = self.play_generation.get().wrapping_add(1);
+        self.play_generation.set(generation);
+        self.torrent_start.borrow_mut().take();
+        self.playing.borrow_mut().take();
+        window.set_source_label("".into());
+        generation
+    }
+
+    fn torrent_request(&self, state: &ReleaseState, position: i32) -> Option<TorrentRequest> {
+        let service = self.torrents.borrow().playback.clone()?;
+        let release = state
+            .release
+            .as_ref()
+            .filter(|release| release.id == state.release_id)?;
+        let request = torrents::request(
+            release,
+            state.selected_dubber()?,
+            state.episode_at(position)?,
+        )?;
+        Some((service, request))
+    }
+}
+
+type TorrentRequest = (Arc<torrents::Service>, anirust_torrent::PrepareRequest);
 
 // ---------------------------------------------------------------------------
 // Account
@@ -1577,7 +1666,7 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
                 return;
             }
 
-            app.playing.borrow_mut().take();
+            app.invalidate_play(&window);
             app.settings.local_load_failures.set(load_failures);
             app.settings.tracks_stale.set(true);
             window.set_download_playback_error(false);
@@ -1885,6 +1974,27 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
 fn wire_release(window: &MainWindow, app: &Rc<App>) {
     let weak = window.as_weak();
 
+    window.on_prefetch_torrent({
+        let app = Rc::clone(app);
+        let weak = weak.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            if window.get_screen() != "release" || window.get_playing() {
+                return;
+            }
+            let state = app.release.borrow();
+            let resume = state.resume_position();
+            let position = (resume > 0)
+                .then_some(resume)
+                .or_else(|| state.episodes.iter().map(|episode| episode.position).min());
+            if let Some((service, request)) =
+                position.and_then(|position| app.torrent_request(&state, position))
+            {
+                service.warm(request);
+            }
+        }
+    });
+
     window.on_select_dubber({
         let app = Rc::clone(app);
         let weak = weak.clone();
@@ -2120,16 +2230,15 @@ fn keep_playing(window: &MainWindow, app: &Rc<App>) -> Option<release::Then> {
     }
     let player = app.bridge.player();
     let at = player.position().filter(|at| !at.is_zero());
-    if let Err(error) = player.stop() {
-        tracing::warn!(%error, "stopping the previous voice-over failed");
-    }
+    app.bridge.stop();
+    let generation = app.invalidate_play(window);
     window.set_state("loading".into());
 
     let app = Rc::clone(app);
     Some(Box::new(move |window: &MainWindow| {
         // The viewer may have closed the player, or picked another episode,
         // while the list was on its way.
-        if !window.get_playing() || window.get_current_episode() != position {
+        if !window.get_playing() || app.play_generation.get() != generation {
             return;
         }
         if app.release.borrow().episode_at(position).is_some() {
@@ -2164,7 +2273,7 @@ fn play(window: &MainWindow, app: &Rc<App>, position: i32) {
 /// for stretches at a time and carries most of the catalogue — so giving up on
 /// the first failure would present a temporary outage as a broken client.
 fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Duration>) {
-    let (attempt, dubber, index, title, release_id, duration, poster) = {
+    let (attempt, torrent, dubber, index, title, release_id, duration, poster) = {
         let state = app.release.borrow();
         if state.episode_at(position).is_none() {
             tracing::warn!(position, "no such episode in this source");
@@ -2176,6 +2285,7 @@ fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Dur
         };
         (
             attempt,
+            app.torrent_request(&state, position),
             state.selected_dubber().map(|d| d.name.clone()),
             state.index_of(position).unwrap_or_default(),
             state
@@ -2193,6 +2303,8 @@ fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Dur
             state.release.as_ref().and_then(release_poster),
         )
     };
+
+    let generation = app.invalidate_play(window);
 
     // Discord is told before the stream resolves, as the viewer already chose
     // what to watch: a status that only appears ten seconds later reads as a
@@ -2238,49 +2350,277 @@ fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Dur
     window.set_episode_failed(false);
     window.set_playing(true);
 
-    // "Continue watching" on every other client the account is signed in to is
-    // built from this.
-    record_in_history(&app.release, &app.client, position);
-
     let weak = window.as_weak();
     let api = (*app.client).clone();
     let resolver = (*app.registry).clone();
+    let http = app.http.clone();
+    let history = HistoryEntry {
+        release_id,
+        source_id: attempt.selected_source_id,
+        position,
+    };
+    let torrent_service = torrent.as_ref().map(|(service, _)| Arc::clone(service));
+    // A click often arrives before the prefetch has finished. Keep the same
+    // request so that a torrent which becomes ready while the ordinary
+    // stream is playing can still take over, instead of being only a cache
+    // entry for a replay nobody makes.
+    let late_torrent = torrent.clone();
     let app = Rc::clone(app);
 
     tasks::spawn(
-        async move { attempt.resolve(&api, &resolver).await },
-        move |resolved| {
+        async move {
+            attempt
+                .resolve_playback(&api, &resolver, &http, torrent)
+                .await
+        },
+        move |(stream, torrent)| {
             let Some(window) = weak.upgrade() else { return };
+            let had_torrent = torrent.is_some();
+            tracing::debug!(
+                had_torrent,
+                late = late_torrent.is_some(),
+                resume = resume.map(|at| at.as_secs()),
+                "resolved the episode for playback"
+            );
 
             // The viewer may have stepped on while this was in flight; what
             // came back is then for an episode nobody is waiting for.
-            if window.get_screen() != "release" || window.get_current_episode() != position {
+            if window.get_screen() != "release" || app.play_generation.get() != generation {
                 tracing::debug!(position, "discarding a stream for a superseded episode");
                 return;
             }
 
-            match resolved {
-                Ok(stream) => start(
-                    &window,
-                    &app.bridge,
-                    &app.playing,
-                    &app.settings,
-                    stream,
-                    resume,
-                ),
-                Err(error) => {
-                    tracing::error!(%error, position, "could not resolve the episode");
-                    // Nothing to show, so the picture area goes back to the
-                    // release — saying why, rather than looking like the click
-                    // was ignored.
-                    window.set_state("idle".into());
-                    window.set_playing(false);
-                    window.set_current_episode(0);
-                    window.set_episode_failed(true);
+            // A settings change may have replaced the service during lookup.
+            if let Some(torrent) = torrent
+                && torrent_service
+                    .as_ref()
+                    .zip(app.torrents.borrow().playback.as_ref())
+                    .is_some_and(|(previous, current)| Arc::ptr_eq(previous, current))
+            {
+                let status = app.bridge.player().status();
+                let url = torrent.stream.variants[0].url.clone();
+                let active = ActiveStream {
+                    stream: torrent.stream,
+                    source: "TorrServer".to_owned(),
+                    torrent: Some(TorrentTracks {
+                        quality: torrent.quality,
+                        tracks: Arc::new(torrent.tracks),
+                    }),
+                };
+                if let Err(error) = start(&window, &app, active, resume) {
+                    tracing::debug!(%error, "could not open TorrServer stream");
+                } else {
+                    *app.torrent_start.borrow_mut() = Some(TorrentStart {
+                        url,
+                        fallback: stream.ok(),
+                        resume,
+                        history: Some(history),
+                        file_loads: status.file_loads,
+                        load_failures: status.load_failures,
+                        opened_at: Instant::now(),
+                        applying_tracks: false,
+                        pause_after_load: false,
+                    });
+                    prefetch_next(&app, position);
+                    return;
                 }
+            }
+            if start_web(&window, &app, stream, resume) {
+                history.record(&app.client);
+                if !had_torrent && let Some(torrent) = late_torrent {
+                    spawn_late_torrent(
+                        &window,
+                        &app,
+                        torrent,
+                        generation,
+                        position,
+                        resume,
+                        Instant::now(),
+                    );
+                }
+                prefetch_next(&app, position);
             }
         },
     );
+}
+
+/// A torrent that was still probing when the ordinary stream started. If it
+/// is ready while the episode is still near its beginning, open it at the
+/// current position and keep the ordinary stream as the fallback.
+fn spawn_late_torrent(
+    window: &MainWindow,
+    app: &Rc<App>,
+    torrent: TorrentRequest,
+    generation: u64,
+    position: i32,
+    resume: Option<Duration>,
+    started_at: Instant,
+) {
+    let (service, request) = torrent;
+    let weak = window.as_weak();
+    let app = Rc::clone(app);
+    let http = app.http.clone();
+    tracing::debug!(position, "waiting for a late torrent");
+    tasks::spawn(
+        async move {
+            let prepared = service.prepare(request).await?;
+            torrents::Playback::from_prepared(&http, prepared)
+                .await
+                .ok()
+        },
+        move |playback| {
+            let Some(playback) = playback else {
+                tracing::debug!(position, "the late torrent did not become playable");
+                return;
+            };
+            tracing::debug!(position, "the late torrent is ready");
+            let Some(window) = weak.upgrade() else { return };
+            if app.play_generation.get() != generation
+                || window.get_screen() != "release"
+                || !window.get_playing()
+                || position != window.get_current_episode()
+            {
+                tracing::debug!(
+                    position,
+                    generation,
+                    current = app.play_generation.get(),
+                    episode = window.get_current_episode(),
+                    "the late torrent belongs to a playback that is gone"
+                );
+                return;
+            }
+
+            let status = app.bridge.player().status();
+            tracing::debug!(
+                position,
+                at = status.position.map(|at| at.as_secs()),
+                state = ?status.state,
+                "late torrent status"
+            );
+            if matches!(status.state, PlaybackState::Idle | PlaybackState::Ended) {
+                tracing::debug!(position, state = ?status.state, "not switching with nothing to continue");
+                return;
+            }
+            // Paused is a normal way to wait: switching and staying paused
+            // keeps the viewer where they were, only with a better copy.
+            let paused = status.state == PlaybackState::Paused;
+            let at = status
+                .position
+                .filter(|at| !at.is_zero())
+                .or(resume)
+                .unwrap_or_default();
+            // The wait is measured on the wall clock, not the media
+            // position: a resumed episode starts ten minutes in but is still
+            // only a few seconds old, and that is exactly a good moment to
+            // move to the better copy.
+            if started_at.elapsed() >= Duration::from_secs(60) {
+                tracing::debug!(
+                    position,
+                    waited = started_at.elapsed().as_secs(),
+                    "too late to switch"
+                );
+                return;
+            }
+
+            let (web, height) = {
+                let playing = app.playing.borrow();
+                let Some(active) = playing.as_ref() else {
+                    tracing::debug!(position, "nothing is playing to switch from");
+                    return;
+                };
+                if active.torrent.is_some() {
+                    tracing::debug!(position, "already playing from TorrServer");
+                    return;
+                }
+                let Some(best) = active.stream.best() else {
+                    tracing::debug!(position, "the ordinary stream has no rendition");
+                    return;
+                };
+                (
+                    WebStream {
+                        stream: active.stream.clone(),
+                        source: active.source.clone(),
+                    },
+                    best.height,
+                )
+            };
+            let torrent_height = playback.stream.best().map_or(0, |variant| variant.height);
+            if torrent_height < height {
+                tracing::debug!(
+                    position,
+                    torrent_height,
+                    web_height = height,
+                    "the torrent is not better than the ordinary stream"
+                );
+                return;
+            }
+
+            let url = playback
+                .stream
+                .variants
+                .first()
+                .map(|variant| variant.url.clone())
+                .unwrap_or_default();
+            let active = ActiveStream {
+                stream: playback.stream,
+                source: "TorrServer".to_owned(),
+                torrent: Some(TorrentTracks {
+                    quality: playback.quality,
+                    tracks: Arc::new(playback.tracks),
+                }),
+            };
+            if let Err(error) = start(&window, &app, active, Some(at)) {
+                tracing::debug!(%error, "could not switch to the TorrServer stream");
+                // The failed open may have replaced the web stream; put it
+                // back rather than leaving a black picture.
+                let _ = start_web(&window, &app, Ok(web), Some(at));
+                return;
+            }
+            *app.torrent_start.borrow_mut() = Some(TorrentStart {
+                url,
+                fallback: Some(web),
+                resume: Some(at),
+                history: None,
+                file_loads: status.file_loads,
+                load_failures: status.load_failures,
+                opened_at: Instant::now(),
+                applying_tracks: false,
+                pause_after_load: paused,
+            });
+            tracing::info!(
+                position = at.as_secs(),
+                height = torrent_height,
+                paused,
+                "switched to the TorrServer stream"
+            );
+        },
+    );
+}
+
+/// Warms the torrent for the next episode while this one plays. The delay
+/// leaves the current probe and track selection alone; by the time the viewer
+/// reaches the next episode, its torrent is already cached.
+fn prefetch_next(app: &App, position: i32) {
+    let (service, request) = {
+        let state = app.release.borrow();
+        let Some(next) = state
+            .episodes
+            .iter()
+            .map(|episode| episode.position)
+            .filter(|&next| next > position)
+            .min()
+        else {
+            return;
+        };
+        let Some(request) = app.torrent_request(&state, next) else {
+            return;
+        };
+        request
+    };
+    tasks::background(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        service.warm(request);
+    });
 }
 
 /// Everywhere one episode might be found, in the order worth trying.
@@ -2292,43 +2632,110 @@ struct Attempt {
     release_id: i64,
     dubber_id: i64,
     position: i32,
+    selected_source_id: Option<i64>,
+    selected_source_name: String,
     /// The URL the selected source already gave us, so the common case costs
     /// no extra request.
     known: Option<String>,
     /// The voice-over's other sources, tried only if that URL fails.
-    fallbacks: Vec<i64>,
+    fallbacks: Vec<(i64, String)>,
+}
+
+struct WebStream {
+    stream: ResolvedStream,
+    source: String,
 }
 
 impl Attempt {
     fn for_episode(state: &ReleaseState, position: i32) -> Option<Self> {
         let dubber = state.selected_dubber()?;
-        let selected = state.selected_source().map(|s| s.id);
+        let selected = state.selected_source();
 
         Some(Self {
             release_id: state.release_id,
             dubber_id: dubber.id,
             position,
+            selected_source_id: selected.map(|source| source.id).filter(|&id| id > 0),
+            selected_source_name: selected
+                .map(|source| source.name.clone())
+                .unwrap_or_default(),
             known: state.episode_at(position).map(|e| e.url.clone()),
             fallbacks: state
                 .sources
                 .iter()
-                .map(|s| s.id)
-                .filter(|id| Some(*id) != selected)
+                .filter(|source| Some(source.id) != selected.map(|source| source.id))
+                .map(|source| (source.id, source.name.clone()))
                 .collect(),
         })
     }
 
+    async fn resolve_playback(
+        self,
+        client: &Client,
+        registry: &Registry,
+        http: &reqwest::Client,
+        torrent: Option<TorrentRequest>,
+    ) -> (Result<WebStream>, Option<torrents::Playback>) {
+        let web = self.resolve(client, registry);
+        let Some((service, request)) = torrent else {
+            return (web.await, None);
+        };
+        // The torrent is the preferred source, not a race with the ordinary
+        // one. Wait for the search, metadata and track probe; Kodik only
+        // starts if that produced nothing, or if it is still not ready after
+        // this long — which is itself the "too slow" signal.
+        const TORRENT_WAIT: Duration = Duration::from_secs(25);
+        let prepare = async {
+            let Some(prepared) = service.prepare(request).await else {
+                return Ok(None);
+            };
+            torrents::Playback::from_prepared(http, prepared)
+                .await
+                .map(Some)
+        };
+        let (web, torrent) = tokio::join!(web, tokio::time::timeout(TORRENT_WAIT, prepare));
+        let torrent = match torrent {
+            Ok(Ok(torrent)) => torrent,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "could not prepare torrent playback");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("torrent was not ready within the playback wait");
+                None
+            }
+        };
+        let ordinary = web.as_ref().ok().map(|web| &web.stream);
+        let height = ordinary
+            .and_then(ResolvedStream::best)
+            .map_or(0, |variant| variant.height);
+        let torrent = torrent.and_then(|mut torrent| {
+            if torrent.stream.best()?.height < height {
+                return None;
+            }
+            torrent.stream.opening = torrent
+                .stream
+                .opening
+                .or_else(|| ordinary.and_then(|stream| stream.opening));
+            Some(torrent)
+        });
+        (web, torrent)
+    }
+
     /// Resolves the first source that yields a playable stream.
-    async fn resolve(self, client: &Client, registry: &Registry) -> Result<ResolvedStream> {
+    async fn resolve(self, client: &Client, registry: &Registry) -> Result<WebStream> {
         let mut failures = Vec::new();
 
         if let Some(url) = self.known
             && let Some(stream) = try_url(registry, url, &mut failures).await
         {
-            return Ok(stream);
+            return Ok(WebStream {
+                stream,
+                source: self.selected_source_name,
+            });
         }
 
-        for source_id in self.fallbacks {
+        for (source_id, source) in self.fallbacks {
             let episodes = match client
                 .episodes(
                     self.release_id,
@@ -2350,7 +2757,7 @@ impl Attempt {
             };
 
             if let Some(stream) = try_url(registry, episode.url, &mut failures).await {
-                return Ok(stream);
+                return Ok(WebStream { stream, source });
             }
         }
 
@@ -2382,23 +2789,66 @@ async fn try_url(
     }
 }
 
+fn start_web(
+    window: &MainWindow,
+    app: &App,
+    web: Result<WebStream>,
+    resume: Option<Duration>,
+) -> bool {
+    let result = web.and_then(|web| {
+        start(
+            window,
+            app,
+            ActiveStream {
+                stream: web.stream,
+                source: if web.source.trim().is_empty() {
+                    "Anixart".to_owned()
+                } else {
+                    web.source
+                },
+                torrent: None,
+            },
+            resume,
+        )
+    });
+    if let Err(error) = result {
+        tracing::error!(%error, position = window.get_current_episode(), "could not play the episode");
+        window.set_state("idle".into());
+        window.set_playing(false);
+        window.set_current_episode(0);
+        window.set_episode_failed(true);
+        return false;
+    }
+    true
+}
+
 /// Points the player at a resolved stream.
 fn start(
     window: &MainWindow,
-    bridge: &Rc<VideoBridge>,
-    playing: &Playing,
-    settings: &Rc<Settings>,
-    stream: ResolvedStream,
+    app: &App,
+    active: ActiveStream,
     resume: Option<Duration>,
-) {
-    let Some(best) = stream.best() else {
-        tracing::error!("resolved a stream with no renditions");
-        window.set_state("idle".into());
-        window.set_playing(false);
-        window.set_episode_failed(true);
-        return;
-    };
+) -> Result<()> {
+    let stream = &active.stream;
+    let best = stream
+        .best()
+        .context("resolved a stream with no renditions")?;
     tracing::info!(url = %best.url, height = best.height, "resolved");
+
+    let is_torrent = active.torrent.is_some();
+    let (url, headers) = if is_torrent {
+        // The relay's header map belongs to ordinary CDN streams. Keep
+        // TorrServer Basic auth on the direct connection to TorrServer.
+        (best.url.clone(), stream.headers.clone())
+    } else {
+        relay::route(&best.url, stream.headers.clone())
+    };
+    let mut source = MediaSource::new(url).headers(headers);
+    source.manual_tracks = is_torrent;
+    if let Some(at) = resume {
+        source = source.start_at(at);
+    }
+    app.bridge.play(source)?;
 
     window.set_qualities(slint::ModelRc::new(slint::VecModel::from(
         stream
@@ -2408,36 +2858,163 @@ fn start(
             .collect::<Vec<slint::SharedString>>(),
     )));
     window.set_quality(0);
+    app.settings.quality.set(0);
     window.set_has_skip(stream.opening.is_some());
+    window.set_source_label(active.label(best.height).into());
 
-    let source_url = best.url.clone();
-    let mut source = {
-        let (url, headers) = relay::route(&best.url, stream.headers.clone());
-        MediaSource::new(&url).headers(
-            headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_str())),
-        )
-    };
-    if let Some(at) = resume {
-        source = source.start_at(at);
-    }
-
-    if let Err(error) = bridge.play(source) {
-        tracing::error!(error = format!("{error:#}"), url = %source_url, "could not start playback");
-        window.set_state("idle".into());
-        window.set_playing(false);
-        window.set_episode_failed(true);
-        return;
-    }
-
-    *playing.borrow_mut() = Some(stream);
+    *app.playing.borrow_mut() = Some(active);
     // A different file: whatever the menus list now belongs to the last one.
-    settings.tracks_stale.set(true);
+    app.settings.tracks_stale.set(true);
     // And any drift answered on the last file says nothing about this one.
-    settings.reset_sync();
+    app.settings.reset_sync();
     // A new episode starts playing, whatever the last one was doing.
-    settings.pause_wanted.set(None);
+    app.settings.pause_wanted.set(None);
+    Ok(())
+}
+
+impl ActiveStream {
+    fn label(&self, height: u32) -> String {
+        let quality = match &self.torrent {
+            Some(torrent) => torrent.quality.clone(),
+            None if height > 0 => format!("{height}p"),
+            None => String::new(),
+        };
+        match (self.source.is_empty(), quality.is_empty()) {
+            (true, _) => quality,
+            (false, true) => self.source.clone(),
+            (false, false) => format!("{} · {quality}", self.source),
+        }
+    }
+}
+
+/// The file-loaded event and path keep a late snapshot of the last episode
+/// from applying this episode's track selection to it.
+fn poll_torrent_start(window: &MainWindow, app: &Rc<App>, status: &anirust_player::Status) -> bool {
+    let mut pending = app.torrent_start.borrow_mut();
+    let Some(start) = pending.as_mut() else {
+        return false;
+    };
+    if start.applying_tracks {
+        return false;
+    }
+    let loaded = status.loaded
+        && status.file_loads != start.file_loads
+        && status.path.as_deref() == Some(&start.url);
+    if !loaded {
+        // Opening the torrent aborts the ordinary stream that was playing.
+        // libmpv reports that end-file as an error, so the first few seconds
+        // are not evidence about the new file. With the neural filters on,
+        // the old file's VapourSynth teardown can take several seconds, so
+        // the grace is generous. Without it a late switch would see the old
+        // stream's abort and fall straight back to what it was replacing.
+        let settled = start.opened_at.elapsed() >= Duration::from_secs(10);
+        if settled && status.load_failures != start.load_failures {
+            tracing::warn!(
+                url = %start.url,
+                failures = status.load_failures,
+                "TorrServer file load failed; falling back"
+            );
+            drop(pending);
+            fallback_from_torrent(window, app, anyhow::anyhow!("TorrServer file did not load"));
+            return true;
+        }
+        if start.opened_at.elapsed() >= Duration::from_secs(25) {
+            tracing::warn!(
+                url = %start.url,
+                "TorrServer file did not load in time; falling back"
+            );
+            drop(pending);
+            fallback_from_torrent(window, app, anyhow::anyhow!("TorrServer file did not load"));
+            return true;
+        }
+        return false;
+    }
+    // The file-loaded event can arrive a poll before mpv has published its
+    // track list. Applying a title-based selection to an empty list would
+    // look like a mismatch and throw away a perfectly good torrent.
+    if status.track_count < 2 {
+        return false;
+    }
+    let tracks = app
+        .playing
+        .borrow()
+        .as_ref()
+        .and_then(|active| active.torrent.as_ref())
+        .map(|torrent| Arc::clone(&torrent.tracks));
+    let Some(tracks) = tracks else { return false };
+    start.applying_tracks = true;
+    let url = start.url.clone();
+    let (done, ready) = tokio::sync::oneshot::channel();
+    app.bridge
+        .player()
+        .later("select torrent tracks", move |player| {
+            let result = if player.mpv().get_property::<String>("path").ok().as_deref()
+                == Some(url.as_str())
+            {
+                tracks.apply(player)
+            } else {
+                Err(anyhow::anyhow!(
+                    "the current file changed before track selection"
+                ))
+            };
+            let _ = done.send(result);
+            Ok(())
+        });
+
+    let app = Rc::clone(app);
+    let weak = window.as_weak();
+    let generation = app.play_generation.get();
+    let _ = slint::spawn_local(async move {
+        let result = ready
+            .await
+            .context("the player stopped before selecting tracks")
+            .and_then(|result| result);
+        let Some(window) = weak.upgrade() else { return };
+        if app.play_generation.get() != generation {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                if let Some(start) = app.torrent_start.borrow_mut().take() {
+                    if start.pause_after_load {
+                        window.set_paused(true);
+                        app.bridge
+                            .player()
+                            .later("pause after the torrent switch", |player| {
+                                player.set_paused(true)
+                            });
+                    }
+                    if let Some(history) = start.history {
+                        history.record(&app.client);
+                    }
+                }
+                app.settings.tracks_stale.set(true);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "TorrServer track selection failed; falling back");
+                fallback_from_torrent(&window, &app, error);
+            }
+        }
+    });
+    false
+}
+
+fn fallback_from_torrent(window: &MainWindow, app: &App, error: anyhow::Error) {
+    let Some(start) = app.torrent_start.borrow_mut().take() else {
+        return;
+    };
+    tracing::warn!(%error, "could not play TorrServer stream; trying ordinary playback");
+    app.bridge.stop();
+    app.playing.borrow_mut().take();
+    window.set_has_video(false);
+    window.set_has_skip(false);
+    window.set_state("loading".into());
+    window.set_source_label("".into());
+    if start_web(window, app, start.fallback.ok_or(error), start.resume)
+        && let Some(history) = start.history
+    {
+        history.record(&app.client);
+    }
 }
 
 /// Turns one episode URL into a stream, through an extractor when a host
@@ -2460,34 +3037,29 @@ async fn resolve_url(registry: &Registry, url: String) -> Result<ResolvedStream>
     })
 }
 
-/// Adds an episode to the account's history.
-///
-/// Silent when signed out, which is most of the time: an anonymous client has
-/// nowhere to put this, and the local store already covers the same ground for
-/// this machine.
-fn record_in_history(state: &Rc<RefCell<ReleaseState>>, client: &Rc<Client>, position: i32) {
-    if !client.is_authenticated() {
-        return;
+impl HistoryEntry {
+    /// Recorded once on playback start, with the originally selected source
+    /// id even when the episode came from TorrServer or another Anixart host.
+    fn record(self, client: &Client) {
+        let Self {
+            release_id,
+            source_id,
+            position,
+        } = self;
+        let (Some(source_id), true) = (source_id, client.is_authenticated()) else {
+            return;
+        };
+
+        let api = client.clone();
+        tasks::spawn(
+            async move { api.history_add(release_id, source_id, position).await },
+            move |result| {
+                if let Err(error) = result {
+                    tracing::warn!(%error, position, "could not add to history");
+                }
+            },
+        );
     }
-
-    let (release_id, source_id) = {
-        let state = state.borrow();
-        (
-            state.release_id,
-            state.selected_source().map(|source| source.id),
-        )
-    };
-    let Some(source_id) = source_id else { return };
-
-    let api = (**client).clone();
-    tasks::spawn(
-        async move { api.history_add(release_id, source_id, position).await },
-        move |result| {
-            if let Err(error) = result {
-                tracing::warn!(%error, position, "could not add to history");
-            }
-        },
-    );
 }
 
 /// Tells the transport whether there is an episode either side of this one.
@@ -2554,6 +3126,31 @@ struct Settings {
     mlrt: RefCell<[Option<Mlrt>; 3]>,
     /// Only one vendor runtime can be downloaded at a time.
     runtime_fetching: Cell<bool>,
+    /// Which backend that fetch is for, while one is.
+    runtime_fetch_backend: Cell<Option<Backend>>,
+    /// The version that fetch is installing, as the vendor names it.
+    runtime_fetch_version: RefCell<String>,
+    /// The fetch is an update the viewer asked for rather than the first
+    /// setup, which already has a dialog of its own.
+    runtime_fetch_is_update: Cell<bool>,
+    /// How much of the download has arrived: 0..1, or -1 when the vendor
+    /// did not say how large it is.
+    runtime_progress: Cell<f32>,
+    /// The download is in and the archive is being unpacked.
+    runtime_unpacking: Cell<bool>,
+    /// A runtime this session updated, with the version now on disk. It
+    /// needs a restart, so the card says so until one happens.
+    runtime_restart: RefCell<Option<(Backend, String)>>,
+    /// That card was put away; the settings keep the action.
+    runtime_restart_hidden: Cell<bool>,
+    /// The last update failed; the card says why until retried or closed.
+    runtime_update_failed: Cell<bool>,
+    /// The next fetch takes the newest release the plugin can load, not the
+    /// pinned one.
+    fetch_latest: Cell<bool>,
+    /// A newer vendor runtime is offered, never installed unasked.
+    runtime_offer: Cell<bool>,
+    runtime_checks: RefCell<[runtimes::VersionCheck; 3]>,
     /// When the neural filters were last switched on, until they have been
     /// seen working or failing.
     filters_since: Cell<Option<std::time::Instant>>,
@@ -2661,6 +3258,17 @@ impl Settings {
             offered,
             mlrt: RefCell::new(Backend::ALL.map(Mlrt::find)),
             runtime_fetching: Cell::new(false),
+            runtime_fetch_backend: Cell::new(None),
+            runtime_fetch_version: RefCell::new(String::new()),
+            runtime_fetch_is_update: Cell::new(false),
+            runtime_progress: Cell::new(-1.0),
+            runtime_unpacking: Cell::new(false),
+            runtime_restart: RefCell::new(None),
+            runtime_restart_hidden: Cell::new(false),
+            runtime_update_failed: Cell::new(false),
+            fetch_latest: Cell::new(false),
+            runtime_offer: Cell::new(false),
+            runtime_checks: RefCell::new(Default::default()),
             filters_since: Cell::new(None),
             engine_build_said: Cell::new(false),
             display_fps: Cell::new(None),
@@ -2723,6 +3331,7 @@ impl Settings {
         match self.frame_rate.get() {
             adapt::RATE_DOUBLE => Some(TargetRate::Double),
             adapt::RATE_SIXTY => Some(TargetRate::Sixty),
+            adapt::RATE_120 => Some(TargetRate::HundredTwenty),
             adapt::RATE_DISPLAY => Some(TargetRate::Display),
             adapt::RATE_HALF_DISPLAY => Some(TargetRate::HalfDisplay),
             _ => None,
@@ -2756,10 +3365,142 @@ impl Settings {
         let ready = self.on_mlrt();
         window.set_engine_ready(ready);
         window.set_neural_upscale(ready && self.neural_upscale.get());
-        window.set_engine_fetchable(
+        let download = self.backend().and_then(Backend::runtime_download);
+        window.set_runtime_version(
             self.backend()
-                .is_some_and(|backend| backend.download_url().is_some()),
+                .and_then(runtimes::installed_version)
+                .unwrap_or_default()
+                .into(),
         );
+        window.set_runtime_name(self.backend().map_or("", backend_name).into());
+        window.set_runtime_offer(self.runtime_offer.get());
+        window.set_engine_fetchable(
+            download.is_some()
+                && self
+                    .backend()
+                    .and_then(Backend::managed_runtime_dir)
+                    .is_some(),
+        );
+        self.show_runtime_check(window);
+    }
+
+    fn show_runtime_check(&self, window: &MainWindow) {
+        use runtimes::VersionCheck;
+        let (state, version, installed, newer, mismatch, installable) = {
+            let checks = self.runtime_checks.borrow();
+            let check = self
+                .backend()
+                .map(|backend| &checks[backend_index(backend)]);
+            match check {
+                Some(VersionCheck::Checking) => {
+                    ("checking", String::new(), None, false, false, false)
+                }
+                Some(VersionCheck::Failed) => ("failed", String::new(), None, false, false, false),
+                Some(VersionCheck::Latest {
+                    version,
+                    installed,
+                    newer,
+                    mismatch,
+                    installable,
+                }) => (
+                    "latest",
+                    version.clone(),
+                    installed.clone(),
+                    *newer,
+                    *mismatch,
+                    *installable,
+                ),
+                _ => ("", String::new(), None, false, false, false),
+            }
+        };
+        window.set_runtime_check_state(state.into());
+        window.set_runtime_latest(version.as_str().into());
+        window.set_runtime_newer(newer);
+        window.set_runtime_mismatch(mismatch);
+        window.set_runtime_update_available(installable && (newer || mismatch));
+        if let Some(installed) = installed {
+            window.set_runtime_version(installed.into());
+        }
+        self.show_runtime_card(window);
+    }
+
+    /// The card in the window's corner: an offer, a download under way, or
+    /// the restart an update needs. The settings row mirrors it for the
+    /// engine on screen.
+    fn show_runtime_card(&self, window: &MainWindow) {
+        let mut state = "";
+        let mut name = String::new();
+        let mut version = String::new();
+        let mut progress = -1.0;
+        let mut updating = false;
+        let mut restart = false;
+
+        if self.runtime_fetching.get() && self.runtime_fetch_is_update.get() {
+            let fetching = self.runtime_fetch_backend.get();
+            state = if self.runtime_unpacking.get() {
+                "installing"
+            } else {
+                "downloading"
+            };
+            name = fetching.map_or("", backend_name).to_owned();
+            version = self.runtime_fetch_version.borrow().clone();
+            progress = if self.runtime_unpacking.get() {
+                1.0
+            } else {
+                self.runtime_progress.get()
+            };
+            updating = fetching == self.backend();
+        } else if let Some((backend, updated)) = self.runtime_restart.borrow().clone() {
+            restart = Some(backend) == self.backend();
+            if restart {
+                // The check that found the update still holds the old version;
+                // the restart line and the settings row must name the one now
+                // on disk.
+                window.set_runtime_version(updated.clone().into());
+            }
+            if !self.runtime_restart_hidden.get() {
+                state = "restart";
+                name = backend_name(backend).to_owned();
+                version = updated;
+                progress = 0.0;
+            }
+        } else if let Some(backend) = self.backend()
+            && let Some((latest, mismatch)) = self.offered_runtime(backend)
+            && self.runtime_offer.get()
+        {
+            if self.runtime_update_failed.get() {
+                state = "failed";
+            } else if mismatch {
+                state = "mismatch";
+            } else {
+                state = "offer";
+            }
+            name = backend_name(backend).to_owned();
+            version = latest;
+            progress = 0.0;
+        }
+
+        window.set_runtime_card_state(state.into());
+        window.set_runtime_card_name(name.into());
+        window.set_runtime_card_version(version.into());
+        window.set_runtime_update_progress(progress);
+        window.set_runtime_updating(updating);
+        window.set_runtime_restart(restart);
+    }
+
+    /// A version the shipped plugin can use and this copy can install, with
+    /// whether the installed one is the wrong side of it.
+    fn offered_runtime(&self, backend: Backend) -> Option<(String, bool)> {
+        match &self.runtime_checks.borrow()[backend_index(backend)] {
+            runtimes::VersionCheck::Latest {
+                version,
+                newer,
+                mismatch,
+                installable: true,
+                ..
+            } if *newer || *mismatch => Some((version.clone(), *mismatch)),
+            _ => None,
+        }
     }
 
     /// What the menus ask the neural filters for.
@@ -2970,6 +3711,21 @@ fn backend_name(backend: Backend) -> &'static str {
     }
 }
 
+/// A stable key for "this engine, this version", to remember a refused
+/// update without a string in the copyable preferences.
+fn engine_update_key(backend: Backend, version: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in backend_name(backend)
+        .bytes()
+        .chain(std::iter::once(b':'))
+        .chain(version.bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
 const PREFERRED_BACKENDS: [Backend; 3] = [Backend::TensorRt, Backend::MigraphX, Backend::OpenVino];
 
 /// The highest-priority engine this build offers for a detected GPU.
@@ -2991,6 +3747,73 @@ fn backend_index(backend: Backend) -> usize {
         .unwrap_or(0)
 }
 
+fn wire_runtime_checks(
+    window: &MainWindow,
+    settings: &Rc<Settings>,
+    http: reqwest::Client,
+    prefs: &Rc<Cell<preferences::Preferences>>,
+) {
+    let chosen = Rc::clone(settings);
+    let weak = window.as_weak();
+    let prefs = Rc::clone(prefs);
+    window.on_check_runtime_version(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let Some(backend) = chosen.backend() else {
+            return;
+        };
+        let index = backend_index(backend);
+        {
+            let mut checks = chosen.runtime_checks.borrow_mut();
+            if matches!(checks[index], runtimes::VersionCheck::Checking) {
+                return;
+            }
+            checks[index] = runtimes::VersionCheck::Checking;
+        }
+        chosen.runtime_offer.set(false);
+        chosen.runtime_update_failed.set(false);
+        window.set_runtime_offer(false);
+        chosen.show_runtime_check(&window);
+        let chosen = Rc::clone(&chosen);
+        let weak = weak.clone();
+        let http = http.clone();
+        let prefs = Rc::clone(&prefs);
+        tasks::spawn(
+            async move { runtimes::check_version(backend, &http).await },
+            move |result| {
+                let offer = match &result {
+                    Ok(runtimes::VersionCheck::Latest {
+                        version,
+                        newer,
+                        mismatch,
+                        installable: true,
+                        ..
+                    }) if *newer || *mismatch => {
+                        prefs.get().dismissed_engine_update != engine_update_key(backend, version)
+                    }
+                    _ => false,
+                };
+                chosen.runtime_checks.borrow_mut()[index] = result.unwrap_or_else(|error| {
+                    tracing::warn!(%error, ?backend, "could not check the runtime release");
+                    runtimes::VersionCheck::Failed
+                });
+                chosen.runtime_offer.set(offer);
+                if let Some(window) = weak.upgrade() {
+                    chosen.show_runtime_check(&window);
+                    window.set_runtime_offer(offer);
+                }
+            },
+        );
+    });
+
+    let chosen = Rc::clone(settings);
+    let weak = window.as_weak();
+    window.on_open_runtime_releases(move || {
+        if let (Some(window), Some(backend)) = (weak.upgrade(), chosen.backend()) {
+            window.invoke_open_link(runtimes::releases_url(backend).into());
+        }
+    });
+}
+
 fn describe_fetch(progress: runtimes::Progress, ru: bool) -> String {
     const MB: u64 = 1024 * 1024;
     match (progress, ru) {
@@ -3001,7 +3824,8 @@ fn describe_fetch(progress: runtimes::Progress, ru: bool) -> String {
             },
             true,
         ) => {
-            format!("Скачано {} из {} МБ", done / MB, total / MB)
+            let percent = (done * 100).checked_div(total).unwrap_or(0).min(100);
+            format!("Скачано {} из {} МБ ({percent}%)", done / MB, total / MB)
         }
         (
             runtimes::Progress::Fetching {
@@ -3010,7 +3834,8 @@ fn describe_fetch(progress: runtimes::Progress, ru: bool) -> String {
             },
             false,
         ) => {
-            format!("{} of {} MB", done / MB, total / MB)
+            let percent = (done * 100).checked_div(total).unwrap_or(0).min(100);
+            format!("{} of {} MB ({percent}%)", done / MB, total / MB)
         }
         (runtimes::Progress::Fetching { done, total: None }, true) => {
             format!("Скачано {} МБ", done / MB)
@@ -3078,7 +3903,12 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         .collect::<Vec<_>>();
     window.set_engine_choices(slint::ModelRc::new(slint::VecModel::from(choices)));
     window.set_recommended_engine(preferred as i32);
+    window.set_migraphx_installer_available(runtimes::can_install_migraphx());
     settings.show_engine(window);
+    wire_runtime_checks(window, settings, app.http.clone(), &app.prefs);
+    if app.prefs.get().check_updates && settings.on_mlrt() {
+        window.invoke_check_runtime_version();
+    }
 
     // The player opens as it was left, when that is kept.
     let kept = app.prefs.get().player.in_force();
@@ -3235,7 +4065,7 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
             current
                 .borrow()
                 .as_ref()
-                .and_then(|stream| stream.opening)
+                .and_then(|active| active.stream.opening)
                 .map(|range| Duration::from_secs(u64::from(range.end)))
         };
         // Where the player will land, so the pause can end when it does. A
@@ -3311,12 +4141,14 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
     let chosen = Rc::clone(settings);
     let current = Rc::clone(playing);
     let switch = Rc::clone(bridge);
+    let weak = window.as_weak();
     window.on_set_quality(move |index| {
         let index = index.max(0) as usize;
-        let stream = current.borrow();
-        let Some(stream) = stream.as_ref() else {
+        let active = current.borrow();
+        let Some(active) = active.as_ref().filter(|active| active.torrent.is_none()) else {
             return;
         };
+        let stream = &active.stream;
         let Some(variant) = stream.variants.get(index) else {
             return;
         };
@@ -3340,6 +4172,9 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
             return;
         }
         chosen.tracks_stale.set(true);
+        if let Some(window) = weak.upgrade() {
+            window.set_source_label(active.label(variant.height).into());
+        }
     });
 
     let chosen = Rc::clone(settings);
@@ -3616,7 +4451,12 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         chosen
             .engine
             .set(engine_kept(index.max(0) as usize, &chosen.offered));
+        chosen.runtime_offer.set(false);
+        chosen.runtime_update_failed.set(false);
+        chosen.fetch_latest.set(false);
         if let Some(window) = weak.upgrade() {
+            window.set_runtime_error("".into());
+            window.set_runtime_offer(false);
             chosen.show_engine(&window);
         }
         keep_now();
@@ -3648,6 +4488,7 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
                     );
                 } else {
                     window.set_runtime_error("".into());
+                    window.set_runtime_prompt_upscale(true);
                     window.set_neural_prompt(true);
                 }
                 return;
@@ -3744,11 +4585,35 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         };
         let Some(window) = weak.upgrade() else { return };
         if chosen.runtime_fetching.replace(true) {
+            chosen.fetch_latest.set(false);
             return;
         }
+        let latest = chosen.fetch_latest.replace(false);
         let ru = window.get_lang() == "ru";
         window.set_runtime_error("".into());
-        let downloadable = backend.download_url().is_some();
+        let downloadable = latest || (!chosen.on_mlrt() && window.get_engine_fetchable());
+        chosen.runtime_fetch_backend.set(Some(backend));
+        *chosen.runtime_fetch_version.borrow_mut() = window.get_runtime_latest().into();
+        chosen.runtime_fetch_is_update.set(latest);
+        chosen.runtime_progress.set(-1.0);
+        chosen.runtime_unpacking.set(false);
+        chosen.runtime_update_failed.set(false);
+        if latest {
+            // A new update replaces any restart card still waiting.
+            chosen.runtime_restart_hidden.set(true);
+        }
+        if downloadable {
+            window.set_runtime_fetch(
+                if ru {
+                    "Подключаюсь…"
+                } else {
+                    "Connecting…"
+                }
+                .into(),
+            );
+        }
+        chosen.show_runtime_check(&window);
+
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel::<runtimes::Progress>();
         let report_window = weak.clone();
         let reporter = slint::spawn_local(async move {
@@ -3756,19 +4621,23 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
                 let Some(window) = report_window.upgrade() else {
                     return;
                 };
+                match progress {
+                    runtimes::Progress::Fetching { done, total } => {
+                        #[allow(clippy::cast_precision_loss)]
+                        let fraction = total
+                            .filter(|total| *total > 0)
+                            .map_or(-1.0, |total| (done as f64 / total as f64) as f32);
+                        window.set_runtime_update_progress(fraction);
+                        window.set_runtime_card_state("downloading".into());
+                    }
+                    runtimes::Progress::Unpacking => {
+                        window.set_runtime_update_progress(1.0);
+                        window.set_runtime_card_state("installing".into());
+                    }
+                }
                 window.set_runtime_fetch(describe_fetch(progress, ru).into());
             }
         });
-        if downloadable {
-            window.set_runtime_fetch(
-                if ru {
-                    "Скачиваю…"
-                } else {
-                    "Downloading…"
-                }
-                .into(),
-            );
-        }
 
         let chosen = Rc::clone(&chosen);
         let weak = weak.clone();
@@ -3779,10 +4648,14 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         tasks::spawn(
             async move {
                 if downloadable {
-                    runtimes::fetch(http, backend, move |progress| {
+                    let report = move |progress| {
                         let _ = send.send(progress);
-                    })
-                    .await?;
+                    };
+                    if latest {
+                        runtimes::fetch_latest(http, backend, report).await?;
+                    } else {
+                        runtimes::fetch(http, backend, report).await?;
+                    }
                 }
                 Ok::<(), String>(())
             },
@@ -3791,13 +4664,31 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
                     reporter.abort();
                 }
                 chosen.runtime_fetching.set(false);
+                chosen.runtime_fetch_backend.set(None);
+                chosen.runtime_fetch_version.borrow_mut().clear();
+                chosen.runtime_fetch_is_update.set(false);
+                chosen.runtime_progress.set(-1.0);
+                chosen.runtime_unpacking.set(false);
                 let Some(window) = weak.upgrade() else { return };
                 window.set_runtime_fetch("".into());
                 chosen.refresh_mlrt();
-                chosen.show_engine(&window);
                 let selected = chosen.backend() == Some(backend);
-                let ready = chosen.mlrt.borrow()[backend_index(backend)].is_some();
+                let ready =
+                    result.is_ok() && chosen.mlrt.borrow()[backend_index(backend)].is_some();
                 if ready {
+                    if latest {
+                        let installed = runtimes::installed_version(backend)
+                            .unwrap_or_else(|| window.get_runtime_latest().to_string());
+                        *chosen.runtime_restart.borrow_mut() = Some((backend, installed));
+                        chosen.runtime_restart_hidden.set(false);
+                    }
+                } else if latest {
+                    chosen.runtime_update_failed.set(true);
+                }
+                chosen.show_engine(&window);
+                if ready {
+                    chosen.runtime_offer.set(false);
+                    window.set_runtime_offer(false);
                     if selected {
                         window.set_neural_prompt(false);
                         if enable_upscale {
@@ -3811,26 +4702,125 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
                     show_hint(
                         &window,
                         if ru {
-                            format!("{name} готов")
+                            if latest {
+                                format!("{name} обновлён — перезапустите AniRust")
+                            } else {
+                                format!("{name} готов")
+                            }
+                        } else if latest {
+                            format!("{name} updated — restart AniRust")
                         } else {
                             format!("{name} is ready")
                         },
                     );
+                    // The check that found the old version (or none) is stale
+                    // now: ask again so the row names what is on disk and a
+                    // mismatch clears.
+                    window.invoke_check_runtime_version();
                     return;
                 }
                 if let Err(error) = &result {
                     tracing::warn!(%error, ?backend, "the runtime was not fetched");
                 }
-                let message = match (result.is_err(), ru) {
-                    (true, true) => format!("Не удалось скачать {name}. Попробуйте ещё раз."),
-                    (true, false) => format!("Could not download {name}. Try again."),
-                    (false, true) => format!("{name} пока не найден."),
-                    (false, false) => format!("{name} was not found."),
+                let message = match (result.as_ref().err(), ru) {
+                    (Some(error), true) => format!("Не удалось скачать {name}: {error}"),
+                    (Some(error), false) => format!("Could not download {name}: {error}"),
+                    (None, true) => format!("{name} пока не найден."),
+                    (None, false) => format!("{name} was not found."),
                 };
-                if selected && window.get_neural_prompt() {
-                    window.set_runtime_error(message.into());
-                } else {
+                if latest || selected {
+                    window.set_runtime_error(message.as_str().into());
+                }
+                if !selected || !window.get_neural_prompt() {
                     show_hint(&window, message);
+                }
+            },
+        );
+    });
+
+    // A newer vendor runtime: TensorRT-RTX updates within its 1.x ABI;
+    // MIGraphX goes through the distribution's package manager.
+    let chosen = Rc::clone(settings);
+    let weak = window.as_weak();
+    window.on_update_runtime(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let Some(backend) = chosen.backend() else {
+            return;
+        };
+        match backend {
+            Backend::MigraphX => window.invoke_install_migraphx(),
+            Backend::TensorRt => {
+                chosen.runtime_update_failed.set(false);
+                chosen.fetch_latest.set(true);
+                window.invoke_fetch_runtime(false);
+            }
+            Backend::OpenVino => {}
+        }
+    });
+
+    window.on_restart_app(move || match update::relaunch() {
+        Ok(()) => {
+            let _ = slint::quit_event_loop();
+        }
+        Err(error) => tracing::warn!(%error, "could not restart AniRust"),
+    });
+
+    let chosen = Rc::clone(settings);
+    let weak = window.as_weak();
+    let prefs = Rc::clone(&app.prefs);
+    window.on_dismiss_runtime_update(move || {
+        let Some(window) = weak.upgrade() else { return };
+        if chosen.runtime_restart.borrow().is_some() {
+            chosen.runtime_restart_hidden.set(true);
+            chosen.show_runtime_check(&window);
+            return;
+        }
+        if chosen.runtime_update_failed.get() {
+            chosen.runtime_update_failed.set(false);
+            chosen.show_runtime_check(&window);
+            return;
+        }
+        let Some(backend) = chosen.backend() else {
+            return;
+        };
+        let mut kept = prefs.get();
+        kept.dismissed_engine_update =
+            engine_update_key(backend, window.get_runtime_latest().as_str());
+        prefs.set(kept);
+        kept.save();
+        chosen.runtime_offer.set(false);
+        window.set_runtime_offer(false);
+        chosen.show_runtime_check(&window);
+    });
+
+    let chosen = Rc::clone(settings);
+    let weak = window.as_weak();
+    window.on_install_migraphx(move || {
+        let Some(window) = weak.upgrade() else { return };
+        if chosen.backend() != Some(Backend::MigraphX) || window.get_migraphx_installer_open() {
+            return;
+        }
+        let Some(mut terminal) = runtimes::open_migraphx_installer() else {
+            window.invoke_open_link(runtimes::MIGRAPHX_GUIDE.into());
+            return;
+        };
+        window.set_migraphx_installer_open(true);
+        let chosen = Rc::clone(&chosen);
+        let weak = weak.clone();
+        tasks::spawn(
+            async move { tokio::task::spawn_blocking(move || terminal.wait()).await },
+            move |_| {
+                let Some(window) = weak.upgrade() else { return };
+                window.set_migraphx_installer_open(false);
+                if chosen.backend() == Some(Backend::MigraphX) {
+                    chosen.runtime_offer.set(false);
+                    window.set_runtime_offer(false);
+                    if Mlrt::find(Backend::MigraphX).is_some() {
+                        window.invoke_fetch_runtime(
+                            window.get_neural_prompt() && window.get_runtime_prompt_upscale(),
+                        );
+                    }
+                    window.invoke_check_runtime_version();
                 }
             },
         );
@@ -3996,13 +4986,11 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
 
     // Closing the player stops decoding: a stream running behind a screen
     // nobody is looking at costs bandwidth for nothing.
-    let current = Rc::clone(playing);
     let bridge = Rc::clone(bridge);
     let app = Rc::clone(app);
     let weak = window.as_weak();
     window.on_close_player(move || {
         bridge.stop();
-        current.borrow_mut().take();
         app.now_playing.borrow_mut().take();
         app.settings.reset_sync();
         app.settings.seek_resume.set(false);
@@ -4010,6 +4998,7 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         app.settings.pause_wanted.set(None);
 
         let Some(window) = weak.upgrade() else { return };
+        app.invalidate_play(&window);
         window.set_playing(false);
         window.set_current_episode(0);
         window.set_state("idle".into());
@@ -4485,6 +5474,9 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             let Some(status) = status else {
                 return;
             };
+            if poll_torrent_start(&window, &app, &status) {
+                return;
+            }
             if window.get_screen() == "local-playback"
                 && !status.loaded
                 && status.load_failures != settings.local_load_failures.get()
@@ -4495,6 +5487,20 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             }
             let position = status.position.unwrap_or_default();
             let duration = status.duration;
+            if let Some((_, height)) = status.video_size
+                && let Some(active) = app.playing.borrow().as_ref()
+                && active.torrent.is_none()
+                && active
+                    .stream
+                    .variants
+                    .get(settings.quality.get())
+                    .is_some_and(|variant| variant.height == 0)
+            {
+                let label = active.label(height);
+                if label != window.get_source_label().as_str() {
+                    window.set_source_label(label.into());
+                }
+            }
 
             // A seek in flight keeps reporting where it was for a moment.
             // While the bar holds the position the viewer picked, the clock
@@ -4609,13 +5615,18 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             // Not while a seek is in flight: the position reported then is the
             // one being left behind, and writing it down would move a saved
             // place backwards.
-            if window.get_screen() == "release" && !scrubbing {
+            let episode_active =
+                app.playing.borrow().is_some() && app.torrent_start.borrow().is_none();
+            if window.get_screen() == "release" && episode_active && !scrubbing {
                 remember(&state, &client, &window, position, duration, &ticks);
             }
 
             // Following on to the next episode is what a viewer who watched
             // one to the end was going to ask for anyway.
-            if playback == PlaybackState::Ended && window.get_screen() == "release" {
+            if playback == PlaybackState::Ended
+                && window.get_screen() == "release"
+                && episode_active
+            {
                 if !was_ended.replace(true) {
                     tracing::info!("episode ended; going on to the next");
                     advance();
@@ -5080,6 +6091,22 @@ fn release_id_from_args() -> Result<Option<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_engine_update_key_separates_engines_and_versions() {
+        assert_eq!(
+            engine_update_key(Backend::TensorRt, "1.6.1.120"),
+            engine_update_key(Backend::TensorRt, "1.6.1.120")
+        );
+        assert_ne!(
+            engine_update_key(Backend::TensorRt, "1.6.1.120"),
+            engine_update_key(Backend::TensorRt, "1.6.1.121")
+        );
+        assert_ne!(
+            engine_update_key(Backend::TensorRt, "10.2"),
+            engine_update_key(Backend::MigraphX, "10.2")
+        );
+    }
 
     #[test]
     fn a_failed_filter_is_explained_by_the_last_line_of_its_note() {

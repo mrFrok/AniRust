@@ -4,9 +4,7 @@
 // account, and what the program is.
 //
 // One page of grouped rows, the way the phone client does it: a heading, a
-// card of rows under it, the control on the right of each row. Nothing is a
-// form — a setting is read, not filled in — so there are no input boxes here
-// except the ones a choice needs.
+// card of rows under it, with controls alongside their labels where possible.
 //
 // Kept on a destination of its own at the foot of the rail rather than at the
 // bottom of the profile, where it used to be: a profile is somebody, and
@@ -20,6 +18,74 @@ import { Scheme, Accent } from "../globals/scheme.slint";
 import { Tint } from "../globals/tint.slint";
 import { QuietButton } from "../components/quiet-button.slint";
 import { Dropdown } from "../components/release-parts.slint";
+import { Field } from "../components/ui-kit.slint";
+
+export struct TorrentOptions {
+    enabled: bool,
+    managed: bool,
+    torrserver-url: string,
+    torrserver-username: string,
+    torrserver-password: string,
+    prowlarr-url: string,
+    prowlarr-api-key: string,
+    anilibria: bool,
+    rutor: bool,
+    nyaa: bool,
+    allow-passkey: bool,
+}
+
+export global TorrentSettings {
+    in-out property <TorrentOptions> options;
+    in property <string> status;
+    in property <string> managed-state;
+    in property <string> managed-progress;
+    in property <bool> managed-supported;
+    in property <bool> managed-checking;
+    out property <bool> managed-busy: managed-state == "preparing" || managed-state == "fetching"
+        || managed-state == "starting" || managed-state == "stopping";
+    out property <string> managed-label: !managed-supported ? Tr.torrserver-managed-unsupported
+        : managed-state == "fetching" ? Tr.torrserver-managed-download(managed-progress)
+        : managed-state == "starting" ? Tr.torrserver-managed-starting
+        : managed-state == "preparing" ? Tr.torrserver-managed-preparing
+        : managed-state == "stopping" ? Tr.torrserver-managed-stopping
+        : managed-state == "failed" ? Tr.torrserver-managed-failed
+        : managed-checking ? Tr.torrserver-checking
+        : managed-state == "no-ffprobe" ? Tr.torrserver-managed-no-ffprobe
+        : managed-state == "ready" ? Tr.torrserver-managed-ready : "";
+    in property <bool> show-consent: false;
+    in property <bool> sources-checking: false;
+    in property <string> anilibria-status;
+    in property <string> rutor-status;
+    in property <string> nyaa-status;
+    in property <string> prowlarr-status;
+    in property <bool> prowlarr-configured: false;
+    callback save(TorrentOptions);
+    callback check();
+    callback check-sources();
+}
+
+component SourceCheckRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> status;
+
+    spacing: Spacing.base;
+
+    Text {
+        text: root.title;
+        color: MaterialPalette.on-surface;
+        font-size: Typography.body-medium-size;
+        horizontal-stretch: 1;
+    }
+
+    Text {
+        text: root.status == "ok" ? Tr.tracker-reachable
+            : root.status == "blocked" ? Tr.tracker-unreachable
+            : root.status == "checking" ? Tr.tracker-checking
+            : Tr.tracker-not-configured;
+        color: root.status == "blocked" ? MaterialPalette.error : MaterialPalette.on-surface-variant;
+        font-size: Typography.body-medium-size;
+    }
+}
 
 /// A heading over a group of rows, with a line of explanation when the group
 /// needs one.
@@ -176,6 +242,26 @@ export component SettingsPage inherits Rectangle {
     in property <bool> normalize;
     in property <bool> frames-available;
     in property <bool> engine-ready;
+    in property <bool> engine-fetchable;
+    in property <bool> migraphx-installer-available;
+    in property <string> runtime-fetch;
+    in property <string> runtime-version;
+    in property <string> runtime-check-state;
+    in property <string> runtime-latest;
+    in property <bool> runtime-newer;
+    /// The installed runtime is not the build the plugin was compiled
+    /// against, so it must not be used.
+    in property <bool> runtime-mismatch;
+    /// A newer runtime can be installed, and has not been put away.
+    in property <bool> runtime-offer;
+    /// A newer runtime can be installed, whether or not the card is put away.
+    in property <bool> runtime-update-available;
+    /// A runtime fetch is under way for this engine.
+    in property <bool> runtime-updating;
+    /// The fetch finished and the new runtime needs a restart.
+    in property <bool> runtime-restart;
+    /// The card's target when AniRust had to report a supported sibling.
+    in property <string> runtime-compat;
     in property <int> frame-rate;
     in property <int> rife-model;
     in property <int> neural-engine;
@@ -217,6 +303,11 @@ export component SettingsPage inherits Rectangle {
     callback set-frame-rate(int);
     callback set-rife-model(int);
     callback set-neural-engine(int);
+    callback open-runtime-setup();
+    callback check-runtime-version();
+    callback open-runtime-releases();
+    callback update-runtime();
+    callback restart-app();
     callback set-subtitle-scale(int);
     callback set-decoder(int);
     callback set-upscale(int);
@@ -453,7 +544,9 @@ export component SettingsPage inherits Rectangle {
                     if root.has-engine-choice: ToggleRow {
                         title: Tr.neural-upscale;
                         detail: root.engine-ready
-                            ? Tr.neural-upscale-hint : Tr.neural-runtime-required;
+                            ? Tr.neural-upscale-hint
+                            : root.runtime-mismatch ? Tr.runtime-mismatch-short
+                            : Tr.neural-runtime-required;
                         on: root.neural-upscale;
                         flipped => { root.toggle-neural-upscale(); }
                     }
@@ -488,11 +581,12 @@ export component SettingsPage inherits Rectangle {
                                 { text: Tr.off },
                                 { text: "×2" },
                                 { text: "60" },
+                                { text: "120" },
                                 { text: Tr.frame-rate-display },
                             ];
                             // Both display-based modes share a slot; choosing it
                             // explicitly uses the full display rate.
-                            property <int> wanted: min(root.frame-rate, 3);
+                            property <int> wanted: min(root.frame-rate, 4);
                             init => { self.current-index = self.wanted; }
                             changed wanted => { self.current-index = self.wanted; }
 
@@ -536,6 +630,66 @@ export component SettingsPage inherits Rectangle {
                                     text: root.engine-labels[id];
                                     clicked => { root.set-neural-engine(id); }
                                 }
+                            }
+                        }
+                    }
+
+                    if root.neural-engine > 0: RowSeparator {}
+
+                    if root.neural-engine > 0: ChoiceRow {
+                        title: Tr.runtime-library;
+                        detail: (root.runtime-updating && root.runtime-fetch != ""
+                                ? root.runtime-fetch
+                            : root.runtime-mismatch
+                                ? Tr.runtime-unsupported(root.runtime-version, root.runtime-latest)
+                            : root.engine-ready ? Tr.runtime-ready : Tr.runtime-missing)
+                            + (root.runtime-restart
+                                ? "\n" + Tr.runtime-restart-needed(root.runtime-version) : "")
+                            + (root.runtime-version == "" || root.runtime-restart || root.runtime-mismatch
+                                ? "" : "\n" + Tr.runtime-reference(root.runtime-version))
+                            + (root.runtime-check-state == "" || root.runtime-mismatch ? "" : "\n"
+                                + Tr.runtime-release-status(root.runtime-check-state, root.runtime-latest, root.runtime-newer))
+                            + (root.neural-engine == 2 && root.runtime-newer ? "\n"
+                                + Tr.runtime-pinned(root.runtime-version) : "")
+                            + (root.neural-engine == 3 && root.runtime-compat != "" ? "\n"
+                                + Tr.runtime-compat(root.runtime-compat) : "");
+
+                        FlexboxLayout {
+                            spacing: Spacing.small;
+                            flex-wrap: wrap;
+                            alignment: start;
+
+                            if !root.engine-ready && !root.runtime-mismatch && root.runtime-fetch == "": FilledButton {
+                                text: Tr.runtime-setup-action(root.neural-engine, root.engine-fetchable, root.migraphx-installer-available);
+                                clicked => { root.open-runtime-setup(); }
+                            }
+
+                            if root.runtime-restart: FilledButton {
+                                text: Tr.restart-now;
+                                clicked => { root.restart-app(); }
+                            }
+
+                            if root.runtime-updating: FilledButton {
+                                text: Tr.engine-update-busy;
+                                enabled: false;
+                            }
+
+                            if root.runtime-update-available && !root.runtime-updating && !root.runtime-restart: FilledButton {
+                                text: root.runtime-mismatch
+                                    ? Tr.engine-update-restore(root.runtime-latest)
+                                    : Tr.engine-update-action;
+                                clicked => { root.update-runtime(); }
+                            }
+
+                            OutlineButton {
+                                text: Tr.runtime-check-release;
+                                enabled: root.runtime-check-state != "checking" && !root.runtime-updating;
+                                clicked => { root.check-runtime-version(); }
+                            }
+
+                            if root.runtime-latest != "": TextButton {
+                                text: Tr.runtime-release-notes;
+                                clicked => { root.open-runtime-releases(); }
                             }
                         }
                     }
@@ -858,6 +1012,223 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
+                }
+            }
+
+            SectionHeading {
+                text: Tr.torrents;
+                detail: Tr.torrents-detail;
+            }
+
+            Group {
+                VerticalLayout {
+                    alignment: start;
+
+                    ToggleRow {
+                        title: Tr.torrents-enable;
+                        on: TorrentSettings.options.enabled;
+                        flipped(value) => {
+                            TorrentSettings.options.enabled = value;
+                            TorrentSettings.save(TorrentSettings.options);
+                        }
+                    }
+                    RowSeparator {}
+                    ChoiceRow {
+                        title: Tr.torrserver-mode;
+
+                        SegmentedButton {
+                            items: [
+                                { text: Tr.torrserver-managed-mode },
+                                { text: Tr.torrserver-external-mode },
+                            ];
+                            property <int> wanted: TorrentSettings.options.managed ? 0 : 1;
+                            init => { self.current-index = self.wanted; }
+                            changed wanted => { self.current-index = self.wanted; }
+                            index-changed(i) => {
+                                if (i != self.wanted) {
+                                    TorrentSettings.options.managed = i == 0;
+                                    TorrentSettings.save(TorrentSettings.options);
+                                }
+                            }
+                        }
+                    }
+                    RowSeparator {}
+                    if TorrentSettings.options.managed: VerticalLayout {
+                        padding: Spacing.base;
+                        spacing: Spacing.small;
+
+                        Text {
+                            text: Tr.torrserver-managed-detail;
+                            color: MaterialPalette.on-surface-variant;
+                            font-size: Typography.body-small-size;
+                            wrap: word-wrap;
+                        }
+                        if TorrentSettings.managed-label != ""
+                            && (TorrentSettings.options.enabled || !TorrentSettings.managed-supported): Text {
+                            text: TorrentSettings.managed-label;
+                            color: MaterialPalette.on-surface;
+                            font-size: Typography.body-medium-size;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+
+                            QuietButton {
+                                text: Tr.torrserver-check;
+                                enabled: TorrentSettings.options.enabled && TorrentSettings.managed-supported
+                                    && !TorrentSettings.managed-busy && !TorrentSettings.managed-checking;
+                                clicked => { TorrentSettings.check(); }
+                            }
+                        }
+                    }
+                    if !TorrentSettings.options.managed: VerticalLayout {
+                        padding: Spacing.base;
+                        spacing: Spacing.base;
+
+                        Field {
+                            label: Tr.torrserver-url;
+                            placeholder-text: "http://127.0.0.1:8090";
+                            text: TorrentSettings.options.torrserver-url;
+                            edited(value) => {
+                                TorrentSettings.options.torrserver-url = value;
+                                TorrentSettings.save(TorrentSettings.options);
+                            }
+                        }
+                        Field {
+                            label: Tr.torrserver-username;
+                            text: TorrentSettings.options.torrserver-username;
+                            edited(value) => {
+                                TorrentSettings.options.torrserver-username = value;
+                                TorrentSettings.save(TorrentSettings.options);
+                            }
+                        }
+                        Field {
+                            label: Tr.torrserver-password;
+                            input-type: password;
+                            text: TorrentSettings.options.torrserver-password;
+                            edited(value) => {
+                                TorrentSettings.options.torrserver-password = value;
+                                TorrentSettings.save(TorrentSettings.options);
+                            }
+                        }
+                        FlexboxLayout {
+                            spacing: Spacing.small;
+                            cross-axis-alignment: center;
+
+                            QuietButton {
+                                text: Tr.torrserver-check;
+                                enabled: TorrentSettings.status != "checking";
+                                clicked => { TorrentSettings.check(); }
+                            }
+                            if TorrentSettings.status != "": Text {
+                                text: TorrentSettings.status == "checking" ? Tr.torrserver-checking
+                                    : TorrentSettings.status == "connected" ? Tr.torrserver-connected
+                                    : TorrentSettings.status == "invalid-url" ? Tr.torrserver-invalid-url
+                                    : Tr.torrserver-unreachable;
+                                color: MaterialPalette.on-surface-variant;
+                                font-size: Typography.body-medium-size;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    RowSeparator {}
+                    VerticalLayout {
+                        padding: Spacing.base;
+                        spacing: Spacing.base;
+
+                        Field {
+                            label: Tr.prowlarr-url;
+                            placeholder-text: "http://127.0.0.1:9696";
+                            text: TorrentSettings.options.prowlarr-url;
+                            edited(value) => {
+                                TorrentSettings.options.prowlarr-url = value;
+                                TorrentSettings.save(TorrentSettings.options);
+                            }
+                        }
+                        Field {
+                            label: Tr.prowlarr-api-key;
+                            input-type: password;
+                            text: TorrentSettings.options.prowlarr-api-key;
+                            edited(value) => {
+                                TorrentSettings.options.prowlarr-api-key = value;
+                                TorrentSettings.save(TorrentSettings.options);
+                            }
+                        }
+                    }
+                    RowSeparator {}
+                    ToggleRow {
+                        title: "AniLibria";
+                        on: TorrentSettings.options.anilibria;
+                        flipped(value) => {
+                            TorrentSettings.options.anilibria = value;
+                            TorrentSettings.save(TorrentSettings.options);
+                        }
+                    }
+                    RowSeparator {}
+                    ToggleRow {
+                        title: "Rutor";
+                        on: TorrentSettings.options.rutor;
+                        flipped(value) => {
+                            TorrentSettings.options.rutor = value;
+                            TorrentSettings.save(TorrentSettings.options);
+                        }
+                    }
+                    RowSeparator {}
+                    ToggleRow {
+                        title: "Nyaa";
+                        on: TorrentSettings.options.nyaa;
+                        flipped(value) => {
+                            TorrentSettings.options.nyaa = value;
+                            TorrentSettings.save(TorrentSettings.options);
+                        }
+                    }
+                    RowSeparator {}
+                    VerticalLayout {
+                        padding: Spacing.base;
+                        spacing: Spacing.small;
+
+                        Text {
+                            text: Tr.torrents-tracker-note;
+                            color: MaterialPalette.on-surface-variant;
+                            font-size: Typography.body-small-size;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+
+                            QuietButton {
+                                text: Tr.check-trackers;
+                                enabled: !TorrentSettings.sources-checking;
+                                clicked => { TorrentSettings.check-sources(); }
+                            }
+                        }
+                        if TorrentSettings.anilibria-status != "": SourceCheckRow {
+                            title: "AniLibria";
+                            status: TorrentSettings.anilibria-status;
+                        }
+                        if TorrentSettings.rutor-status != "": SourceCheckRow {
+                            title: "Rutor";
+                            status: TorrentSettings.rutor-status;
+                        }
+                        if TorrentSettings.nyaa-status != "": SourceCheckRow {
+                            title: "Nyaa";
+                            status: TorrentSettings.nyaa-status;
+                        }
+                        if !TorrentSettings.prowlarr-configured || TorrentSettings.prowlarr-status != "": SourceCheckRow {
+                            title: "Prowlarr";
+                            status: TorrentSettings.prowlarr-status;
+                        }
+                    }
+                    RowSeparator {}
+                    ToggleRow {
+                        title: Tr.torrents-passkey;
+                        detail: Tr.torrents-passkey-warning;
+                        on: TorrentSettings.options.allow-passkey;
+                        flipped(value) => {
+                            TorrentSettings.options.allow-passkey = value;
+                            TorrentSettings.save(TorrentSettings.options);
+                        }
+                    }
                 }
             }
 

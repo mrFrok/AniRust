@@ -29,6 +29,7 @@ export global Tr {
 
     out property <string> speed: lang == "ru" ? "Скорость" : "Speed";
     out property <string> quality: lang == "ru" ? "Качество" : "Quality";
+    out property <string> playback-source: lang == "ru" ? "Источник видео" : "Video source";
     out property <string> subtitles: lang == "ru" ? "Субтитры" : "Subtitles";
     out property <string> audio-track: lang == "ru" ? "Аудио" : "Audio";
     out property <string> dubber: lang == "ru" ? "Озвучка" : "Voice-over";
@@ -36,6 +37,73 @@ export global Tr {
     out property <string> interpolation: lang == "ru" ? "Интерполяция" : "Interpolation";
     out property <string> off: lang == "ru" ? "Выкл" : "Off";
     out property <string> on: lang == "ru" ? "Вкл" : "On";
+
+    // ---- torrents -------------------------------------------------------
+    out property <string> torrents: lang == "ru" ? "Торренты" : "Torrents";
+    out property <string> torrents-consent-title: lang == "ru"
+        ? "Смотреть в лучшем качестве?" : "Watch in better quality?";
+    out property <string> torrents-consent-description: lang == "ru"
+        ? "AniRust может найти видео в лучшем качестве с выбранной озвучкой или субтитрами. Если вы включите торренты, AniRust один раз скачает TorrServer (около 60 МБ) и запустит его. Без ffprobe из FFmpeg будут использоваться обычные стримы."
+        : "AniRust can find better-quality video with your chosen voice-over or subtitles. If you enable torrents, AniRust downloads TorrServer once (about 60 MB) and runs it. Without ffprobe from FFmpeg, AniRust uses the usual streams.";
+    out property <string> torrents-consent-note: lang == "ru"
+        ? "Свой TorrServer можно выбрать в разделе «Настройки → Торренты». AniLibria работает напрямую; Rutor и Nyaa могут требовать VPN."
+        : "You can use your own TorrServer in Settings → Torrents. AniLibria connects directly; Rutor and Nyaa may need a VPN.";
+    out property <string> torrents-consent-enable: lang == "ru" ? "Включить торренты" : "Enable torrents";
+    out property <string> torrents-consent-decline: lang == "ru" ? "Остаться на стримах" : "Keep using streams";
+    out property <string> torrents-detail: lang == "ru"
+        ? "TorrServer помогает найти видео в лучшем качестве с выбранной озвучкой или субтитрами."
+        : "TorrServer helps find better-quality video with the selected voice-over or subtitles.";
+    out property <string> torrents-enable: lang == "ru" ? "Использовать TorrServer" : "Use TorrServer";
+    out property <string> torrserver-mode: lang == "ru" ? "Режим TorrServer" : "TorrServer mode";
+    out property <string> torrserver-managed-mode: lang == "ru" ? "AniRust запускает TorrServer" : "AniRust runs TorrServer";
+    out property <string> torrserver-external-mode: lang == "ru" ? "Свой TorrServer" : "My own TorrServer";
+    out property <string> torrserver-managed-detail: lang == "ru"
+        ? "AniRust скачивает TorrServer один раз (около 60 МБ) и запускает его сам. Для проверки дорожек нужен ffprobe из FFmpeg."
+        : "AniRust downloads TorrServer once (about 60 MB) and runs it. Track probing requires ffprobe from FFmpeg.";
+    out property <string> torrserver-managed-preparing: lang == "ru" ? "Подготовка TorrServer…" : "Preparing TorrServer…";
+    out property <string> torrserver-managed-starting: lang == "ru" ? "Запускается TorrServer…" : "Starting TorrServer…";
+    out property <string> torrserver-managed-stopping: lang == "ru" ? "Останавливается TorrServer…" : "Stopping TorrServer…";
+    out property <string> torrserver-managed-ready: lang == "ru" ? "TorrServer готов" : "TorrServer is ready";
+    out property <string> torrserver-managed-unsupported: lang == "ru"
+        ? "AniRust не может запустить TorrServer на этой платформе. Можно подключить свой сервер."
+        : "AniRust can’t run TorrServer on this platform. You can connect your own server.";
+    out property <string> torrserver-managed-failed: lang == "ru"
+        ? "Не удалось подготовить TorrServer. AniRust использует обычные стримы."
+        : "TorrServer setup failed. AniRust is using the usual streams.";
+    out property <string> torrserver-managed-no-ffprobe: lang == "ru"
+        ? "TorrServer готов, но ffprobe не найден. Установите FFmpeg для проверки дорожек."
+        : "TorrServer is ready, but ffprobe was not found. Install FFmpeg to enable track probing.";
+    public pure function torrserver-managed-download(progress: string) -> string {
+        return (lang == "ru" ? "Скачивается TorrServer… " : "Downloading TorrServer… ") + progress;
+    }
+    out property <string> torrserver-url: lang == "ru" ? "Адрес TorrServer" : "TorrServer URL";
+    out property <string> torrserver-username: lang == "ru" ? "Имя пользователя TorrServer" : "TorrServer username";
+    out property <string> torrserver-password: lang == "ru" ? "Пароль TorrServer" : "TorrServer password";
+    out property <string> torrserver-check: lang == "ru" ? "Проверить подключение" : "Check connection";
+    out property <string> torrserver-checking: lang == "ru" ? "Проверка…" : "Checking…";
+    out property <string> torrserver-connected: lang == "ru" ? "TorrServer доступен" : "TorrServer is reachable";
+    out property <string> torrserver-invalid-url: lang == "ru"
+        ? "Укажите адрес HTTP или HTTPS без логина и пароля."
+        : "Enter an HTTP or HTTPS URL without credentials.";
+    out property <string> torrserver-unreachable: lang == "ru"
+        ? "Не удалось подключиться к TorrServer."
+        : "Could not connect to TorrServer.";
+    out property <string> prowlarr-url: lang == "ru" ? "Адрес Prowlarr (необязательно)" : "Prowlarr URL (optional)";
+    out property <string> prowlarr-api-key: lang == "ru" ? "API-ключ Prowlarr" : "Prowlarr API key";
+    out property <string> torrents-tracker-note: lang == "ru"
+        ? "AniLibria работает напрямую. Rutor и Nyaa могут быть заблокированы провайдером — для них нужен VPN или Prowlarr за туннелем. RuTracker и Kinozal доступны только через Prowlarr."
+        : "AniLibria connects directly. Your ISP may block Rutor and Nyaa; use a VPN or Prowlarr behind a tunnel. RuTracker and Kinozal are available only through Prowlarr.";
+    out property <string> check-trackers: lang == "ru" ? "Проверить трекеры" : "Check trackers";
+    out property <string> tracker-reachable: lang == "ru" ? "доступен" : "reachable";
+    out property <string> tracker-unreachable: lang == "ru" ? "недоступен" : "unreachable";
+    out property <string> tracker-checking: lang == "ru" ? "проверка…" : "checking…";
+    out property <string> tracker-not-configured: lang == "ru" ? "не настроен" : "not configured";
+    out property <string> torrents-passkey: lang == "ru"
+        ? "Разрешать ссылки с passkey (влияет на рейтинг трекера)"
+        : "Allow passkey links (affects tracker ratio)";
+    out property <string> torrents-passkey-warning: lang == "ru"
+        ? "Загрузка по личной ссылке может снизить ваш рейтинг на трекере. На публичные трекеры эта настройка не влияет."
+        : "Downloading through a personal link can lower your tracker ratio. This does not affect public trackers.";
 
     // ---- state -----------------------------------------------------------
     out property <string> loading: lang == "ru" ? "Загрузка…" : "Loading…";
@@ -88,18 +156,18 @@ export global Tr {
     out property <string> engine-vulkan: lang == "ru" ? "Vulkan · любая видеокарта" : "Vulkan · any GPU";
     out property <string> engine-tensorrt: lang == "ru" ? "TensorRT · NVIDIA RTX" : "TensorRT · NVIDIA RTX";
     out property <string> tensorrt-needed: lang == "ru"
-        ? "Для нейросетевого апскейла на NVIDIA RTX скачайте TensorRT for RTX (около 90 МБ). AniRust скачает библиотеку с сайта NVIDIA; действуют условия NVIDIA."
-        : "Neural upscaling on NVIDIA RTX requires TensorRT for RTX (about 90 MB). AniRust downloads it from NVIDIA under NVIDIA's terms.";
-    out property <string> tensorrt-fetch: lang == "ru" ? "Скачать у NVIDIA" : "Fetch from NVIDIA";
+        ? "AniRust скачает TensorRT for RTX с сайта NVIDIA (около 90–100 МБ). Действуют условия NVIDIA."
+        : "AniRust downloads TensorRT for RTX from NVIDIA (about 90–100 MB), under NVIDIA's terms.";
+    out property <string> tensorrt-fetch: lang == "ru" ? "Скачать у NVIDIA" : "Download from NVIDIA";
     out property <string> neural-title-tensorrt: lang == "ru"
-        ? "Для апскейла нужен TensorRT"
-        : "Upscaling requires TensorRT";
+        ? "Настройка TensorRT for RTX"
+        : "Set up TensorRT for RTX";
     out property <string> neural-title-openvino: lang == "ru"
-        ? "Для апскейла нужен OpenVINO"
-        : "Upscaling requires OpenVINO";
+        ? "Настройка OpenVINO"
+        : "Set up OpenVINO";
     out property <string> neural-title-migraphx: lang == "ru"
-        ? "Для апскейла нужен MIGraphX"
-        : "Upscaling requires MIGraphX";
+        ? "Настройка MIGraphX"
+        : "Set up MIGraphX";
     out property <string> neural-runtime-required: lang == "ru"
         ? "Настроить движок для вашей видеокарты"
         : "Set up the engine for your GPU";
@@ -107,12 +175,116 @@ export global Tr {
     out property <string> engine-openvino: lang == "ru" ? "OpenVINO · Intel" : "OpenVINO · Intel";
     out property <string> engine-migraphx: lang == "ru" ? "MIGraphX · AMD" : "MIGraphX · AMD";
     out property <string> openvino-needed: lang == "ru"
-        ? "Для нейросетевого апскейла на Intel скачайте OpenVINO (55–110 МБ). AniRust скачает библиотеку с сайта Intel (лицензия Apache 2.0)."
-        : "Neural upscaling on Intel requires OpenVINO (55–110 MB). AniRust downloads it from Intel (Apache 2.0 license).";
-    out property <string> openvino-fetch: lang == "ru" ? "Скачать у Intel" : "Fetch from Intel";
+        ? "AniRust скачает OpenVINO с сайта Intel (около 55–115 МБ), лицензия Apache 2.0."
+        : "AniRust downloads OpenVINO from Intel (about 55–115 MB), under the Apache 2.0 license.";
+    out property <string> openvino-fetch: lang == "ru" ? "Скачать у Intel" : "Download from Intel";
     out property <string> migraphx-needed: lang == "ru"
-        ? "Установите MIGraphX из ROCm через пакетный менеджер (в Arch — пакет migraphx). Затем нажмите «Проверить снова»: AniRust поищет библиотеку в /opt/rocm."
-        : "Install ROCm's MIGraphX through your package manager (the migraphx package on Arch). Then select Check again: AniRust will look for it in /opt/rocm.";
+        ? "MIGraphX и ROCm устанавливаются через пакетный менеджер. Зависимости могут занять несколько гигабайт. После установки нажмите «Проверить снова»."
+        : "Install MIGraphX and ROCm through your package manager. Dependencies can take several gigabytes. Select Check again after installation.";
+    out property <string> migraphx-pacman: lang == "ru"
+        ? "Откроется терминал с pacman. Он покажет объём загрузки и запросит подтверждение."
+        : "A terminal will open with pacman. It will show the download size and ask for confirmation.";
+    out property <string> migraphx-install: lang == "ru" ? "Установить MIGraphX" : "Install MIGraphX";
+    out property <string> migraphx-guide: lang == "ru" ? "Инструкция AMD" : "AMD installation guide";
+    out property <string> migraphx-terminal: lang == "ru" ? "Подтвердите установку в терминале." : "Confirm the installation in the terminal.";
+    out property <string> runtime-external: lang == "ru"
+        ? "Для этого пути или платформы AniRust не может скачать библиотеку. Если она уже установлена, нажмите «Проверить снова»."
+        : "AniRust cannot download the runtime for this path or platform. If it is already installed, select Check again.";
+    out property <string> runtime-library: lang == "ru" ? "Библиотека движка" : "Engine runtime";
+    out property <string> runtime-ready: lang == "ru" ? "Библиотека найдена" : "Runtime found";
+    out property <string> runtime-missing: lang == "ru" ? "Библиотека не найдена" : "Runtime missing";
+    out property <string> runtime-check-release: lang == "ru" ? "Проверить версии" : "Check versions";
+    out property <string> runtime-release-notes: lang == "ru" ? "Релиз разработчика" : "Vendor release";
+    out property <string> engine-update-action: lang == "ru" ? "Обновить" : "Update";
+    out property <string> engine-update-later: lang == "ru" ? "Позже" : "Later";
+    out property <string> engine-update-busy: lang == "ru" ? "Обновляю…" : "Updating…";
+    out property <string> engine-update-retry: lang == "ru" ? "Повторить" : "Try again";
+    out property <string> engine-update-dismiss: lang == "ru" ? "Закрыть" : "Dismiss";
+    out property <string> restart-now: lang == "ru" ? "Перезапустить" : "Restart";
+    public pure function engine-update-offer(name: string, version: string, installed: string) -> string {
+        return root.lang == "ru"
+            ? "Доступно обновление " + name + " " + version
+                + (installed == "" ? "." : " (у вас " + installed + ").")
+            : "A newer " + name + " is out: " + version
+                + (installed == "" ? "." : " (you have " + installed + ").");
+    }
+    public pure function engine-update-fetching(name: string, version: string, detail: string) -> string {
+        let line = root.lang == "ru"
+            ? "Скачиваю " + name + " " + version
+            : "Downloading " + name + " " + version;
+        return detail == "" ? line + "…" : line + "\n" + detail;
+    }
+    public pure function engine-update-installing(name: string, version: string, detail: string) -> string {
+        let line = root.lang == "ru"
+            ? "Устанавливаю " + name + " " + version
+            : "Installing " + name + " " + version;
+        return detail == "" ? line + "…" : line + "\n" + detail;
+    }
+    public pure function engine-update-restart(name: string, version: string) -> string {
+        return root.lang == "ru"
+            ? name + " " + version + " установлен. Перезапустите AniRust, чтобы использовать новую версию."
+            : name + " " + version + " is installed. Restart AniRust to use it.";
+    }
+    public pure function engine-update-failed(name: string, error: string) -> string {
+        if error != "" { return error; }
+        return root.lang == "ru"
+            ? "Не удалось обновить " + name + "."
+            : "Could not update " + name + ".";
+    }
+    public pure function runtime-restart-needed(version: string) -> string {
+        if version == "" {
+            return root.lang == "ru"
+                ? "Обновление установлено. Перезапустите AniRust."
+                : "The update is installed. Restart AniRust.";
+        }
+        return root.lang == "ru"
+            ? "Версия " + version + " установлена. Перезапустите AniRust."
+            : "Version " + version + " is installed. Restart AniRust.";
+    }
+    public pure function runtime-unsupported(installed: string, supported: string) -> string {
+        return root.lang == "ru"
+            ? "Установлена версия " + installed + ", но эта сборка AniRust работает с " + supported + "."
+            : "Version " + installed + " is installed, but this AniRust build works with " + supported + ".";
+    }
+    out property <string> runtime-mismatch-short: lang == "ru"
+        ? "Версия движка не подходит этой сборке AniRust — поставьте поддерживаемую ниже."
+        : "The engine version does not match this AniRust build — install the supported one below.";
+    public pure function engine-update-mismatch(name: string, installed: string, supported: string) -> string {
+        return root.lang == "ru"
+            ? name + " " + installed + " не подходит этой сборке AniRust: она собрана под " + supported + "."
+            : name + " " + installed + " does not match this AniRust build: it is built for " + supported + ".";
+    }
+    public pure function engine-update-restore(version: string) -> string {
+        return root.lang == "ru" ? "Поставить " + version : "Install " + version;
+    }
+    public pure function runtime-pinned(version: string) -> string {
+        return root.lang == "ru"
+            ? "AniRust использует OpenVINO " + version + " ради совместимости с плагином. Новее — вместе с обновлением AniRust."
+            : "AniRust uses OpenVINO " + version + " for plugin compatibility. A newer one comes with an AniRust update.";
+    }
+    public pure function runtime-reference(version: string) -> string {
+        return root.lang == "ru" ? "Версия для AniRust: " + version : "Version for AniRust: " + version;
+    }
+    public pure function runtime-release-status(state: string, version: string, newer: bool) -> string {
+        if state == "checking" { return root.lang == "ru" ? "Проверяем версии…" : "Checking versions…"; }
+        if state == "failed" { return root.lang == "ru" ? "Не удалось проверить версии. Попробуйте ещё раз." : "Could not check versions. Try again."; }
+        if state == "latest" {
+            return (newer
+                ? (root.lang == "ru" ? "У разработчика есть новая версия: " : "Newer vendor release: ")
+                : (root.lang == "ru" ? "Последний релиз разработчика: " : "Latest vendor release: ")) + version;
+        }
+        return "";
+    }
+    public pure function runtime-setup-action(engine: int, fetchable: bool, pacman: bool) -> string {
+        return engine == 3 ? (pacman ? root.migraphx-install : root.migraphx-guide)
+            : !fetchable ? root.neural-check-runtime
+            : engine == 1 ? root.tensorrt-fetch : root.openvino-fetch;
+    }
+    public pure function runtime-compat(gfx: string) -> string {
+        return root.lang == "ru"
+            ? "Видеокарта " + gfx + " официально не поддерживается ROCm. AniRust включил режим совместимости gfx1030; если появятся артефакты, выберите Vulkan."
+            : "The " + gfx + " GPU is not officially supported by ROCm. AniRust enabled gfx1030 compatibility mode; if the picture breaks, use Vulkan.";
+    }
     out property <string> neural-upscale: lang == "ru" ? "Нейросетевой апскейл ×2" : "Neural upscaling ×2";
     out property <string> neural-upscale-hint: lang == "ru"
         ? "Удваивает разрешение видео. Максимальное разрешение исходника зависит от видеокарты."

@@ -8,7 +8,7 @@ import "fonts/Inter-SemiBold.ttf";
 import { MaterialPalette, MaterialSchemes } from "@material";
 import { Scheme, Appearance, Accent } from "globals/scheme.slint";
 import { Tr } from "globals/tr.slint";
-import { Spacing } from "globals/shape.slint";
+import { Shape, Spacing } from "globals/shape.slint";
 import { Typography } from "globals/typography.slint";
 import { PlayerPage } from "pages/player.slint";
 import { ReleasePage } from "pages/release.slint";
@@ -16,7 +16,8 @@ import { HomePage } from "pages/home.slint";
 import { SignInSheet } from "components/sign-in.slint";
 import { DownloadsPage, EnhanceDialog } from "pages/downloads.slint";
 import { ProfilePage } from "pages/profile.slint";
-import { SettingsPage } from "pages/settings.slint";
+import { SettingsPage, TorrentSettings } from "pages/settings.slint";
+export { TorrentOptions, TorrentSettings } from "pages/settings.slint";
 import { Rail } from "components/rail.slint";
 import { FranchiseSheet } from "components/franchise.slint";
 import { FeedPage } from "pages/feed.slint";
@@ -30,6 +31,7 @@ import { PostEditor } from "components/post-editor.slint";
 import { ChannelAdmin } from "components/channel-admin.slint";
 import { ConfirmSheet } from "components/confirm.slint";
 import { UpdateBanner } from "components/update-banner.slint";
+import { EngineUpdateBanner } from "components/engine-update-banner.slint";
 import { BenchCard } from "components/bench-card.slint";
 import { PickerOption, EpisodeItem, ReleaseCard, DownloadItem, Account, HistoryItem, FeedPost, LinkItem, CommentItem, NotificationItem, PersonItem, ChannelItem, CollectionItem, AccountSettings, VideoItem, EnforcementItem, DraftBlock, SuggestionItem, FranchiseItem } from "structs.slint";
 
@@ -321,6 +323,8 @@ export component MainWindow inherits Window {
     in property <bool> paused: false;
     in property <string> state: "idle";
     in property <string> quality-label: "—";
+    in property <string> source-label;
+    callback prefetch-torrent();
     in property <string> decoder-label: "HW";
     in property <string> speed-label: "1x";
     /// Index into the upscale modes; see the player page.
@@ -328,8 +332,9 @@ export component MainWindow inherits Window {
     in property <int> upscale-quality: 1;
     /// The player's open sheet, if any.
     in-out property <string> player-sheet <=> player.sheet;
-    /// The neural runtime prompt, over the player.
+    /// The neural runtime prompt, shared by playback and settings.
     in-out property <bool> neural-prompt: false;
+    in-out property <bool> runtime-prompt-upscale: false;
     changed playing => {
         if !root.playing { root.neural-prompt = false; }
     }
@@ -401,17 +406,58 @@ export component MainWindow inherits Window {
     in property <int> recommended-engine: 0;
     in property <bool> engine-ready: false;
     in property <bool> engine-fetchable: false;
+    in property <bool> migraphx-installer-available: false;
+    in property <bool> migraphx-installer-open: false;
     in property <string> runtime-fetch;
     in property <string> runtime-error;
+    in property <string> runtime-version;
+    in property <string> runtime-check-state;
+    in property <string> runtime-latest;
+    in property <bool> runtime-newer;
+    /// The installed runtime is not the build the plugin was compiled
+    /// against, so it must not be used.
+    in property <bool> runtime-mismatch;
+    /// A newer vendor runtime can be installed, and the viewer has not put
+    /// this version away.
+    in property <bool> runtime-offer;
+    /// A newer runtime can be installed, whether or not the card is put away.
+    in property <bool> runtime-update-available;
+    /// The engine the runtime belongs to: TensorRT, OpenVINO, MIGraphX.
+    in property <string> runtime-name;
+    /// The runtime card's state: "", "offer", "downloading", "installing",
+    /// "restart" or "failed".
+    in property <string> runtime-card-state;
+    in property <string> runtime-card-name;
+    in property <string> runtime-card-version;
+    /// How far the download has got: 0..1, or negative when the vendor did
+    /// not say how large it is.
+    in property <float> runtime-update-progress: -1.0;
+    /// A runtime fetch is under way for the engine on screen.
+    in property <bool> runtime-updating;
+    /// An update finished for the engine on screen and waits for a restart.
+    in property <bool> runtime-restart;
+    /// The card's target when AniRust had to report a supported sibling.
+    in property <string> runtime-compat;
     in property <bool> neural-upscale: false;
     callback set-neural-engine(int);
     callback fetch-runtime(bool);
+    callback install-migraphx();
+    callback check-runtime-version();
+    callback open-runtime-releases();
+    callback update-runtime();
+    callback restart-app();
+    callback dismiss-runtime-update();
     callback toggle-neural-upscale();
     callback set-neural-upscale(bool);
     /// Which network doubles the picture: 0 Real-ESRGAN, 1 AnimeJaNai,
     /// 2 automatic.
     in property <int> upscale-network: 0;
     callback set-upscale-network(int);
+
+    function open-runtime-setup() {
+        root.runtime-prompt-upscale = false;
+        root.neural-prompt = true;
+    }
 
     // The machine test: "" when there is nothing to show, else "offer",
     // "running" or "done", with the step it is on and what it found.
@@ -783,6 +829,19 @@ export component MainWindow inherits Window {
             normalize: root.normalize;
             frames-available: root.frames-available;
             engine-ready: root.engine-ready;
+            engine-fetchable: root.engine-fetchable;
+            migraphx-installer-available: root.migraphx-installer-available;
+            runtime-fetch: root.runtime-fetch;
+            runtime-version: root.runtime-version;
+            runtime-check-state: root.runtime-check-state;
+            runtime-latest: root.runtime-latest;
+            runtime-newer: root.runtime-newer;
+            runtime-mismatch: root.runtime-mismatch;
+            runtime-offer: root.runtime-offer;
+            runtime-update-available: root.runtime-update-available;
+            runtime-updating: root.runtime-updating;
+            runtime-restart: root.runtime-restart;
+            runtime-compat: root.runtime-compat;
             frame-rate: root.frame-rate;
             rife-model: root.rife-model;
             neural-engine: root.neural-engine;
@@ -818,6 +877,11 @@ export component MainWindow inherits Window {
             set-frame-rate(i) => { root.set-frame-rate(i); }
             set-rife-model(i) => { root.set-rife-model(i); }
             set-neural-engine(i) => { root.set-neural-engine(i); }
+            open-runtime-setup => { root.open-runtime-setup(); }
+            check-runtime-version => { root.check-runtime-version(); }
+            open-runtime-releases => { root.open-runtime-releases(); }
+            update-runtime => { root.update-runtime(); }
+            restart-app => { root.restart-app(); }
             set-subtitle-scale(i) => { root.set-subtitle-scale(i); }
             set-decoder(i) => { root.set-decoder(i); }
             set-upscale(i) => { root.set-upscale(i); }
@@ -1037,6 +1101,7 @@ export component MainWindow inherits Window {
             paused: root.paused;
             state: root.state;
             quality-label: root.quality-label;
+            source-label: root.source-label;
             decoder-label: root.decoder-label;
             speed-label: root.speed-label;
             upscale: root.upscale;
@@ -1056,7 +1121,6 @@ export component MainWindow inherits Window {
             engine-choices: root.engine-choices;
             recommended-engine: root.recommended-engine;
             engine-ready: root.engine-ready;
-            engine-fetchable: root.engine-fetchable;
             runtime-fetch: root.runtime-fetch;
             neural-upscale: root.neural-upscale;
             upscale-network: root.upscale-network;
@@ -1109,7 +1173,7 @@ export component MainWindow inherits Window {
             set-frame-rate(i) => { root.set-frame-rate(i); }
             set-rife-model(i) => { root.set-rife-model(i); }
             set-neural-engine(i) => { root.set-neural-engine(i); }
-            fetch-runtime(upscale) => { root.fetch-runtime(upscale); }
+            open-runtime-setup => { root.open-runtime-setup(); }
             toggle-neural-upscale => { root.toggle-neural-upscale(); }
             toggle-adaptive => { root.toggle-adaptive(); }
             load-audio-file => { root.load-audio-file(); }
@@ -1120,7 +1184,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.playing && root.neural-prompt: FocusScope {
+    if root.neural-prompt: FocusScope {
         width: 100%;
         height: 100%;
         init => { self.focus(); }
@@ -1137,21 +1201,50 @@ export component MainWindow inherits Window {
             height: 100%;
             title: root.neural-engine == 1 ? Tr.neural-title-tensorrt
                 : root.neural-engine == 2 ? Tr.neural-title-openvino : Tr.neural-title-migraphx;
-            text: root.neural-engine == 1 ? Tr.tensorrt-needed
-                : root.neural-engine == 2 ? Tr.openvino-needed : Tr.migraphx-needed;
-            status: root.runtime-fetch != "" ? root.runtime-fetch : root.runtime-error;
-            action: root.runtime-fetch != "" ? ""
-                : !root.engine-fetchable ? Tr.neural-check-runtime
-                : root.neural-engine == 1 ? Tr.tensorrt-fetch : Tr.openvino-fetch;
+            text: root.neural-engine == 3
+                ? Tr.migraphx-needed + (root.migraphx-installer-available ? "\n\n" + Tr.migraphx-pacman : "")
+                : !root.engine-fetchable ? Tr.runtime-external
+                : root.neural-engine == 1 ? Tr.tensorrt-needed : Tr.openvino-needed;
+            status: root.runtime-fetch != "" ? root.runtime-fetch
+                : root.runtime-error != "" ? root.runtime-error
+                : root.neural-engine == 3 && root.migraphx-installer-open ? Tr.migraphx-terminal : "";
+            action: root.runtime-fetch != "" || (root.neural-engine == 3 && root.migraphx-installer-open)
+                ? "" : Tr.runtime-setup-action(root.neural-engine, root.engine-fetchable, root.migraphx-installer-available);
+            secondary-action: root.neural-engine == 3 ? Tr.neural-check-runtime : "";
             dismiss-label: root.runtime-fetch == "" ? Tr.bench-later : Tr.close;
-            confirm => { root.fetch-runtime(true); }
+            confirm => {
+                if (root.neural-engine == 3) { root.install-migraphx(); }
+                else { root.fetch-runtime(root.runtime-prompt-upscale); }
+            }
+            secondary => { root.fetch-runtime(root.runtime-prompt-upscale); }
             dismiss => { root.neural-prompt = false; }
         }
     }
 
+    private property <bool> update-card: !root.update-dismissed
+        && (root.update-state == "available" || root.update-state == "downloading"
+            || root.update-state == "installing" || root.update-state == "failed");
+
+    // Not over a playing episode: the runtime in use keeps working. While an
+    // update runs the card stays until it finishes, and then asks for the
+    // restart it needs.
+    if root.runtime-card-state != "" && !root.playing: EngineUpdateBanner {
+        x: Spacing.navigation-rail + Spacing.base;
+        y: parent.height - self.height - 24px - (root.update-card ? 136px : 0px);
+        state: root.runtime-card-state;
+        progress: root.runtime-update-progress;
+        detail: root.runtime-fetch;
+        name: root.runtime-card-name;
+        version: root.runtime-card-version;
+        installed: root.runtime-version;
+        error: root.runtime-error;
+        update => { root.update-runtime(); }
+        dismiss => { root.dismiss-runtime-update(); }
+        restart => { root.restart-app(); }
+    }
+
     // Over the pages, under the sheets: offered, never in the way of one.
-    if !root.update-dismissed && (root.update-state == "available" || root.update-state == "downloading"
-            || root.update-state == "installing" || root.update-state == "failed"): UpdateBanner {
+    if root.update-card: UpdateBanner {
         x: parent.width - self.width - 24px;
         y: parent.height - self.height - 24px;
         state: root.update-state;
@@ -1427,6 +1520,72 @@ export component MainWindow inherits Window {
             root.sign-in-code = "";
             root.sign-in-mode = "sign-in";
             root.sign-in-error = "";
+        }
+    }
+
+    private property <string> torrserver-notice-state: TorrentSettings.options.managed
+        && TorrentSettings.options.enabled ? TorrentSettings.managed-state : "";
+    changed torrserver-notice-state => {
+        if (root.torrserver-notice-state != "") {
+            torrserver-notice-timer.start();
+            torrserver-notice-timer.restart();
+        }
+    }
+    torrserver-notice-timer := Timer {
+        interval: 8s;
+        running: false;
+        triggered => { self.stop(); }
+    }
+    if !root.playing && !TorrentSettings.show-consent && root.screen != "local-playback"
+        && (root.screen != "home" || root.destination != 6)
+        && root.torrserver-notice-state != ""
+        && (TorrentSettings.managed-busy || torrserver-notice-timer.running): Rectangle {
+        x: Spacing.page + (root.screen == "home" ? rail.width : 0px);
+        y: parent.height - self.height - Spacing.page;
+        width: min(390px, parent.width - self.x - Spacing.page);
+        height: notice.preferred-height;
+        border-radius: Shape.large;
+        background: MaterialPalette.surface-container-high;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #00000060;
+
+        notice := VerticalLayout {
+            padding: Spacing.base;
+            Text {
+                text: TorrentSettings.managed-label;
+                color: MaterialPalette.on-surface;
+                font-size: Typography.body-medium-size;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if TorrentSettings.show-consent && root.screen != "local-playback": FocusScope {
+        width: 100%;
+        height: 100%;
+        init => { self.focus(); }
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) { return accept; }
+            reject
+        }
+
+        ConfirmSheet {
+            width: 100%;
+            height: 100%;
+            dismissible: false;
+            title: Tr.torrents-consent-title;
+            text: Tr.torrents-consent-description;
+            status: Tr.torrents-consent-note;
+            action: Tr.torrents-consent-enable;
+            secondary-action: Tr.torrents-consent-decline;
+            confirm => {
+                TorrentSettings.options.enabled = true;
+                TorrentSettings.save(TorrentSettings.options);
+            }
+            secondary => {
+                TorrentSettings.options.enabled = false;
+                TorrentSettings.save(TorrentSettings.options);
+            }
         }
     }
 

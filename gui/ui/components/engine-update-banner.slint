@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The card that says a newer engine runtime is out, in the window's corner.
+//
+// It offers and never insists: the runtime in use keeps working, the update
+// waits for the button, and the card can be put away until the next release.
+// Once asked, it is not quiet: the download and unpacking show their progress
+// here, and the restart the new runtime needs is stated and can be taken from
+// the card.
+
+import { MaterialPalette, FilledButton, TextButton } from "@material";
+import { Typography } from "../globals/typography.slint";
+import { Shape, Spacing } from "../globals/shape.slint";
+import { Tr } from "../globals/tr.slint";
+
+export component EngineUpdateBanner inherits Rectangle {
+    /// "offer", "downloading", "installing", "restart" or "failed".
+    in property <string> state: "offer";
+    /// 0..1 while downloading or installing; negative when the size is not
+    /// known yet.
+    in property <float> progress: -1.0;
+    /// The download line from the settings row: how many megabytes are in.
+    in property <string> detail;
+    in property <string> name;
+    in property <string> version;
+    in property <string> installed;
+    in property <string> error;
+
+    callback update();
+    callback dismiss();
+    callback restart();
+
+    width: 380px;
+    height: layout.preferred-height;
+    border-radius: Shape.large;
+    background: MaterialPalette.surface-container-high;
+    drop-shadow-blur: 16px;
+    drop-shadow-color: #00000060;
+
+    layout := VerticalLayout {
+        padding: Spacing.base;
+        spacing: Spacing.small;
+
+        HorizontalLayout {
+            spacing: Spacing.small;
+
+            Text {
+                text: root.state == "downloading"
+                        ? Tr.engine-update-fetching(root.name, root.version, root.detail)
+                    : root.state == "installing"
+                        ? Tr.engine-update-installing(root.name, root.version, root.detail)
+                    : root.state == "restart"
+                        ? Tr.engine-update-restart(root.name, root.version)
+                    : root.state == "failed"
+                        ? Tr.engine-update-failed(root.name, root.error)
+                    : root.state == "mismatch"
+                        ? Tr.engine-update-mismatch(root.name, root.installed, root.version)
+                    : Tr.engine-update-offer(root.name, root.version, root.installed);
+                color: MaterialPalette.on-surface;
+                font-size: Typography.body-large-size;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+
+            // An update under way is not closed by accident: it has no close
+            // button until it is finished or has failed.
+            if root.state != "downloading" && root.state != "installing": TouchArea {
+                width: 28px;
+                height: 28px;
+                mouse-cursor: pointer;
+                clicked => { root.dismiss(); }
+
+                Image {
+                    source: @image-url("../icons/close.svg");
+                    colorize: MaterialPalette.on-surface-variant;
+                    width: 18px;
+                    height: 18px;
+                }
+            }
+        }
+
+        if (root.state == "downloading" || root.state == "installing") && root.progress >= 0: Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: MaterialPalette.surface-container-highest;
+
+            Rectangle {
+                x: 0;
+                width: parent.width * (root.state == "installing"
+                    ? 1.0 : clamp(root.progress, 0.0, 1.0));
+                height: 100%;
+                border-radius: 2px;
+                background: MaterialPalette.primary;
+            }
+        }
+
+        if root.state == "offer": HorizontalLayout {
+            spacing: Spacing.small;
+            alignment: end;
+
+            TextButton {
+                text: Tr.engine-update-later;
+                clicked => { root.dismiss(); }
+            }
+
+            FilledButton {
+                text: Tr.engine-update-action;
+                clicked => { root.update(); }
+            }
+        }
+
+        if root.state == "mismatch": HorizontalLayout {
+            spacing: Spacing.small;
+            alignment: end;
+
+            TextButton {
+                text: Tr.engine-update-later;
+                clicked => { root.dismiss(); }
+            }
+
+            FilledButton {
+                text: Tr.engine-update-restore(root.version);
+                clicked => { root.update(); }
+            }
+        }
+
+        if root.state == "restart": HorizontalLayout {
+            spacing: Spacing.small;
+            alignment: end;
+
+            TextButton {
+                text: Tr.engine-update-later;
+                clicked => { root.dismiss(); }
+            }
+
+            FilledButton {
+                text: Tr.restart-now;
+                clicked => { root.restart(); }
+            }
+        }
+
+        if root.state == "failed": HorizontalLayout {
+            spacing: Spacing.small;
+            alignment: end;
+
+            TextButton {
+                text: Tr.engine-update-dismiss;
+                clicked => { root.dismiss(); }
+            }
+
+            FilledButton {
+                text: Tr.engine-update-retry;
+                clicked => { root.update(); }
+            }
+        }
+    }
+}

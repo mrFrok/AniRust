@@ -365,6 +365,7 @@ pub fn select_source(
                     state.borrow_mut().episodes = episodes;
                     show_episodes(&window, &state.borrow());
                     window.set_release_loading(false);
+                    window.invoke_prefetch_torrent();
                     if let Some(then) = then {
                         then(&window);
                     }

@@ -270,6 +270,37 @@ def get_engine_path(
     path.write_text(text, encoding="utf-8")
 
 
+def patch_migraphx_errors(path: pathlib.Path) -> None:
+    """Keeps the driver's own error, not just Python's exit status.
+
+    vsmlrt runs `migraphx-driver` with check=True, so a failure surfaces as
+    "CalledProcessError: Command ... returned non-zero exit status 1" and the
+    driver's stderr is left in mpv's log. The player shows the last line of
+    the traceback, so capturing the tail here puts the real reason there.
+    """
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(
+        text,
+        '''    subprocess.run(args, env=custom_env, check=True, stdout=sys.stderr)
+
+    return mxr_path
+''',
+        '''    result = subprocess.run(
+        args, env=custom_env, stdout=sys.stderr, stderr=subprocess.PIPE, text=True
+    )
+    if result.returncode != 0:
+        detail = "\\n".join(result.stderr.strip().splitlines()[-8:])
+        raise RuntimeError(
+            f"migraphx-driver failed with status {result.returncode}: {detail}"
+        )
+
+    return mxr_path
+''',
+        "migraphx-driver call",
+    )
+    path.write_text(text, encoding="utf-8")
+
+
 def split_rife_warp(model) -> None:
     """Warp the two frames separately in RIFE's first GridSample.
 
@@ -327,6 +358,7 @@ def main() -> None:
     )
     patch_vsmlrt(out / "vsmlrt.py")
     patch_engine_cache(out / "vsmlrt.py")
+    patch_migraphx_errors(out / "vsmlrt.py")
     for name, url in LICENSES.items():
         fetch(url, out / name)
 

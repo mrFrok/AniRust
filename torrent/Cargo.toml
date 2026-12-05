@@ -1,0 +1,29 @@
+[package]
+name = "anirust-torrent"
+description = "Torrent search, release matching and TorrServer playback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.23"
+futures.workspace = true
+quick-xml = "0.42"
+regex.workspace = true
+reqwest.workspace = true
+scraper = "0.29"
+serde.workspace = true
+serde_json.workspace = true
+strsim = "0.11"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+wiremock = "0.6"

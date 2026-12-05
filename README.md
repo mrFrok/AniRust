@@ -39,6 +39,10 @@ Working:
 - **Playback** — Kodik, AniLibria and Sibnet resolved to direct streams;
   hardware decoding; quality, speed, subtitle and audio track selection; skip
   the opening; upscaling, frame generation and the rest of the player below.
+- **Torrents, optionally** — AniRust fetches and runs a TorrServer of its own
+  to find a better-quality release whose real tracks match the chosen
+  voice-over or subtitles; AniLibria, Rutor, Nyaa and Prowlarr are searched,
+  and the ordinary streams remain the fallback. See [Torrents](#torrents).
 - **Continuing** — where an episode was left off is remembered, the list opens
   there, and an episode that ends is followed by the next one.
 - **A release, from the account's side** — its list, favourite and rating
@@ -179,6 +183,28 @@ switched off.
 | P, Ctrl+P | screenshot with subtitles, without |
 | Z X, Shift+Z X | subtitle delay, audio delay |
 
+## Torrents
+
+Playback can come from torrents instead of the streaming hosts. AniRust
+searches AniLibria, Rutor, Nyaa and — when configured — Prowlarr, keeps only
+releases whose actual audio and subtitle tracks match the voice-over or
+subtitles chosen on the release screen, and plays the best-quality one through
+[TorrServer](https://github.com/YouROK/TorrServer). The ordinary streams remain
+the fallback; a slow or failed probe never blocks them.
+
+TorrServer is fetched from its GitHub release on first use — a pinned build,
+checked against its SHA-256 — and started by AniRust on loopback with a data
+folder of its own, so there is no separate install. The track probe also needs
+`ffprobe` from FFmpeg; without it AniRust keeps to the ordinary streams.
+Advanced users can point AniRust at an existing server under **Settings →
+Torrents**. The first launch asks whether to use torrents; the same settings
+section changes that choice later. Prowlarr is optional and is the way to reach
+RuTracker and Kinozal. AniLibria works directly; Rutor and Nyaa may be blocked
+by an ISP — AniRust uses the system network and has no proxy settings of its
+own, so a system VPN/tunnel or Prowlarr behind one is the way through. Magnets
+carrying a personal tracker passkey are skipped by default, because downloading
+through them can lower the tracker ratio.
+
 ## Improving downloads
 
 In **Downloads → Improve**, choose the output resolution and frame rate
@@ -307,7 +333,7 @@ failed on the network, and that is to be cut out.
 git clone https://github.com/mrFrok/AniRust
 ```
 
-Needs Rust 1.90+ and, for the player, `libmpv` >= 2.
+Needs Rust 1.100+ and, for the player, `libmpv` >= 2.
 
 - **Linux** — `libmpv-dev` on Debian and Ubuntu, `mpv` on Arch. The file
   chooser goes through the desktop portal (`xdg-desktop-portal`), and the

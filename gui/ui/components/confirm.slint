@@ -11,10 +11,13 @@ export component ConfirmSheet inherits Rectangle {
     in property <string> title;
     in property <string> text;
     in property <string> action;
+    in property <string> secondary-action;
     in property <string> status;
     in property <string> dismiss-label: Tr.cancel;
+    in property <bool> dismissible: true;
 
     callback confirm();
+    callback secondary();
     callback dismiss();
 
     background: #000000A6;
@@ -22,7 +25,9 @@ export component ConfirmSheet inherits Rectangle {
     accessible-label: root.title;
 
     TouchArea {
-        clicked => { root.dismiss(); }
+        clicked => {
+            if (root.dismissible) { root.dismiss(); }
+        }
     }
 
     Rectangle {
@@ -64,13 +69,19 @@ export component ConfirmSheet inherits Rectangle {
                 wrap: word-wrap;
             }
 
-            HorizontalLayout {
+            FlexboxLayout {
                 spacing: Spacing.small;
                 alignment: end;
+                flex-wrap: wrap;
 
-                TextButton {
+                if root.dismissible: TextButton {
                     text: root.dismiss-label;
                     clicked => { root.dismiss(); }
+                }
+
+                if root.secondary-action != "": TextButton {
+                    text: root.secondary-action;
+                    clicked => { root.secondary(); }
                 }
 
                 if root.action != "": FilledButton {
