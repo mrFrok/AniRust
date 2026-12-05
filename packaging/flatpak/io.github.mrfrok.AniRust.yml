@@ -49,6 +49,8 @@ cleanup:
   - /lib/pkgconfig
   - /share/man
   - /share/doc
+  # The Rust toolchain is a build tool; the binaries statically carry std.
+  - /rust
 
 modules:
   - name: nv-codec-headers
@@ -187,12 +189,28 @@ modules:
         path: ../../target/mlrt
         dest: mlrt-data
 
+  # The 25.08 Rust SDK extension still carries 1.98, while the workspace
+  # declares 1.100. Install the pinned toolchain for this build; cleanup
+  # removes it from the bundle.
+  - name: rust-toolchain
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+      env:
+        RUSTUP_HOME: /app/rust/rustup
+        CARGO_HOME: /app/rust/cargo
+    build-commands:
+      - mkdir -p /app/rust
+      - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
+
   - name: anirust
     buildsystem: simple
     build-options:
-      append-path: /usr/lib/sdk/rust-stable/bin
+      append-path: /app/rust/cargo/bin
       env:
         CARGO_HOME: /run/build/anirust/cargo
+        RUSTUP_HOME: /app/rust/rustup
         # libmpv is in /app, where the linker does not look by itself.
         LIBRARY_PATH: /app/lib
       build-args:

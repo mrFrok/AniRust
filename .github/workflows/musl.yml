@@ -35,7 +35,10 @@ jobs:
         run: |
           docker build -t anirust-musl - <<'DOCKERFILE'
           FROM alpine:3.24
-          RUN apk add --no-cache build-base cargo cmake linux-headers mpv-dev libxkbcommon-dev fontconfig-dev
+          RUN apk add --no-cache build-base cmake linux-headers mpv-dev libxkbcommon-dev fontconfig-dev curl ca-certificates
+          ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+          RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
+          ENV PATH=/usr/local/cargo/bin:$PATH
           DOCKERFILE
           packages=$(docker run --rm anirust-musl apk info -v | LC_ALL=C sort | sha256sum)
           echo "packages=${packages%% *}" >> "$GITHUB_OUTPUT"
@@ -55,7 +58,8 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" \
             --volume "$GITHUB_WORKSPACE:/src" --workdir /src \
             --volume "$RUNNER_TEMP/musl-cache:/build" \
-            --env HOME=/build --env CARGO_HOME=/build/cargo --env CARGO_TARGET_DIR=/build/target \
+            --env HOME=/build --env CARGO_HOME=/build/cargo --env RUSTUP_HOME=/usr/local/rustup \
+            --env CARGO_TARGET_DIR=/build/target \
             --env CARGO_TERM_COLOR \
             anirust-musl sh packaging/linux/build-native-tarball.sh musl
       - uses: actions/upload-artifact@v4

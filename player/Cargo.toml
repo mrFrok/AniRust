@@ -9,7 +9,10 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-libmpv2 = "6"
+# 6.0.1 does not compile on aarch64: its CStr::from_ptr call passes the
+# platform c_char type where this toolchain wants *const u8. 6.0.0 is the
+# version the aarch64 packages last built with.
+libmpv2 = "=6.0.0"
 thiserror.workspace = true
 dirs.workspace = true
 tracing.workspace = true
