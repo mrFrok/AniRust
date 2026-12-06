@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-api"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "reqwest",
  "serde",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-cli"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anirust-api",
  "anirust-download",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-download"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anirust-extract",
  "futures",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-extract"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-gui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anirust-api",
  "anirust-download",
@@ -293,15 +293,18 @@ dependencies = [
  "anirust-player",
  "anirust-torrent",
  "anyhow",
+ "core-foundation 0.10.1",
  "dirs",
  "flate2",
  "futures",
  "glow",
+ "i-slint-core",
  "image",
  "keyring",
  "libc",
  "libloading 0.9.1",
  "minisign-verify",
+ "objc2-app-kit 0.3.2",
  "qrcode",
  "raw-window-handle",
  "reqwest",
@@ -321,16 +324,18 @@ dependencies = [
  "url",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-plasma",
  "windows",
  "winresource",
+ "zbus",
  "zip",
  "zstd",
 ]
 
 [[package]]
 name = "anirust-player"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "dirs",
  "libloading 0.9.1",
@@ -342,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-torrent"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -6100,6 +6105,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -7606,6 +7612,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_repr",
+ "tokio",
  "tracing",
  "uds_windows",
  "uuid",

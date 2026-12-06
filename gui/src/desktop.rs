@@ -137,6 +137,8 @@ pub fn watch_window(window: &crate::MainWindow, multiplier: impl Fn() -> f32 + '
 
     #[cfg(target_os = "linux")]
     let mut glass = watch_glass(window);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let weak = window.as_weak();
     let mut pending = true;
     window.window().on_winit_window_event(move |window, event| {
         match event {
@@ -148,6 +150,17 @@ pub fn watch_window(window: &crate::MainWindow, multiplier: impl Fn() -> f32 + '
             WindowEvent::RedrawRequested if pending => {
                 pending = false;
                 apply_ui_scale(window, multiplier());
+            }
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            WindowEvent::Focused(true) => {
+                let weak = weak.clone();
+                // Run after Slint has processed the focus event and its own
+                // platform settings, so the app override also takes effect.
+                slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                    if let Some(window) = weak.upgrade() {
+                        crate::motion::watch(&window);
+                    }
+                });
             }
             _ => {}
         }

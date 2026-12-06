@@ -2,7 +2,7 @@
 //
 // A release as a browsing screen shows it.
 
-import { MaterialPalette } from "@material";
+import { MaterialPalette, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing, Motion } from "../globals/shape.slint";
 import { ReleaseCard } from "../structs.slint";
@@ -10,9 +10,14 @@ import { ReleaseCard } from "../structs.slint";
 /// One poster with its title underneath.
 export component PosterCard inherits Rectangle {
     in property <ReleaseCard> card;
+    out property <bool> has-focus: touch.has-focus;
     callback clicked;
 
     background: transparent;
+    forward-focus: touch;
+    accessible-role: button;
+    accessible-label: root.card.title;
+    accessible-action-default => { root.clicked(); }
 
     VerticalLayout {
         spacing: Spacing.small;
@@ -70,6 +75,12 @@ export component PosterCard inherits Rectangle {
                     height: 100%;
                 }
             }
+
+            if touch.has-focus: Rectangle {
+                border-radius: Shape.poster;
+                border-width: 2px;
+                border-color: MaterialPalette.primary;
+            }
         }
 
         // Two lines at most, then elided: a wall of cards lives on its
@@ -96,7 +107,8 @@ export component PosterCard inherits Rectangle {
         }
     }
 
-    touch := TouchArea {
+    touch := StateLayerArea {
+        color: transparent;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }

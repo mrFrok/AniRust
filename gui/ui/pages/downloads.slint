@@ -14,6 +14,7 @@ import { EmptyState } from "../components/ui-kit.slint";
 
 component QueueRow inherits Rectangle {
     in property <DownloadItem> item;
+    in property <bool> restore-delete-focus;
     callback play();
     callback enhance();
     callback stop();
@@ -63,6 +64,8 @@ component QueueRow inherits Rectangle {
             if root.item.status == "done": QuietButton {
                 text: Tr.delete;
                 enabled: root.item.can-delete;
+                property <bool> restore: root.restore-delete-focus;
+                changed restore => { if self.restore { self.focus(); } }
                 clicked => { root.delete-file(); }
             }
 
@@ -141,6 +144,7 @@ export component DownloadsPage inherits Rectangle {
     property <int> deleting: -1;
     property <string> delete-path;
     property <bool> delete-error;
+    property <int> restore-delete-item: -1;
 
     background: MaterialPalette.surface;
 
@@ -152,6 +156,12 @@ export component DownloadsPage inherits Rectangle {
     max-height: 100000px;
     horizontal-stretch: 1;
     vertical-stretch: 1;
+
+    heading-focus := FocusScope {
+        width: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
 
     HorizontalLayout {
         Rectangle { horizontal-stretch: 1; }
@@ -190,6 +200,7 @@ export component DownloadsPage inherits Rectangle {
 
             if root.playback-error: Text {
                 text: Tr.dl-playback-error;
+                accessible-live-region: polite;
                 color: MaterialPalette.error;
                 font-size: Typography.body-medium-size;
                 wrap: word-wrap;
@@ -197,6 +208,7 @@ export component DownloadsPage inherits Rectangle {
 
             if root.delete-error: Text {
                 text: Tr.dl-delete-error;
+                accessible-live-region: polite;
                 color: MaterialPalette.error;
                 font-size: Typography.body-medium-size;
                 wrap: word-wrap;
@@ -219,10 +231,12 @@ export component DownloadsPage inherits Rectangle {
 
                     for item in root.items: QueueRow {
                         item: item;
+                        restore-delete-focus: item.index == root.restore-delete-item;
                         play => { root.play(item.index); }
                         enhance => { root.pick-enhancement(item.index); }
                         stop => { root.stop-enhance(item.index); }
                         delete-file => {
+                            root.restore-delete-item = -1;
                             root.delete-error = false;
                             root.delete-path = item.detail;
                             root.deleting = item.index;
@@ -239,9 +253,15 @@ export component DownloadsPage inherits Rectangle {
         title: Tr.dl-delete-title;
         text: root.delete-path + "\n\n" + Tr.dl-delete-confirm;
         action: Tr.delete;
-        dismiss => { root.deleting = -1; }
+        destructive: true;
+        dismiss => {
+            root.restore-delete-item = root.deleting;
+            root.deleting = -1;
+        }
         confirm => {
             root.delete-error = !root.delete-file(root.deleting, root.delete-path);
+            if root.delete-error { root.restore-delete-item = root.deleting; }
+            else { heading-focus.focus(); }
             root.deleting = -1;
         }
     }

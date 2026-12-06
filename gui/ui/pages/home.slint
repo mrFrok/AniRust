@@ -2,7 +2,7 @@
 //
 // Finding something to watch.
 //
-// One page behind every destination on the rail: a search field, a row of tabs,
+// The browsing destinations share a search field, a row of tabs,
 // an optional row of genres, and a wall of posters. What the tabs are called
 // and what they fetch is the window's business — this only says which is
 // selected.
@@ -11,7 +11,7 @@
 // cards never have to know how many fit across, and nothing has to read the
 // width it is being given to work it out.
 
-import { MaterialPalette, FilterChip, CircularProgressIndicator, IconButton, Badge, TextButton, ScrollView } from "@material";
+import { MaterialPalette, FilterChip, CircularProgressIndicator, IconButton, Badge, TextButton, ScrollView, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
@@ -75,6 +75,14 @@ component SearchRow inherits VerticalLayout {
             for item[index] in root.items: PersonChip {
                 width: 240px;
                 person: item;
+                changed has-focus => {
+                    if self.has-focus && row.interactive {
+                        let left = -self.x;
+                        let right = row.width - self.x - self.width;
+                        row.content-x = clamp(clamp(row.content-x, min(right, left), left),
+                            row.width - row.content-width, 0px);
+                    }
+                }
                 clicked => { root.clicked(index); }
             }
         }
@@ -211,6 +219,8 @@ export component HomePage inherits Rectangle {
     /// Whether the grid is showing search results rather than a tab.
     in property <bool> searching: false;
     in property <bool> loading: false;
+    in property <bool> load-failed: false;
+    callback retry-load();
     in-out property <string> query;
     /// The tabs of the current destination, and which is selected.
     in property <[string]> tabs: [];
@@ -307,7 +317,7 @@ export component HomePage inherits Rectangle {
         //
         // The phone client's bar: one round field with a magnifier, then the
         // few things that are always reachable — the bell, a random release,
-        // the account. Enter searches; there is no button to hunt for.
+        // the account.
         Rectangle {
             height: 76px;
             // Painted after its siblings, so that what hangs below it — the
@@ -396,6 +406,8 @@ export component HomePage inherits Rectangle {
                         background: MaterialPalette.surface-container-high;
                         accessible-role: button;
                         accessible-label: Tr.my-profile;
+                        accessible-action-default => { root.open-profile(); }
+                        forward-focus: avatar-touch;
 
                         Image {
                             source: root.avatar;
@@ -415,7 +427,13 @@ export component HomePage inherits Rectangle {
                             visible: !root.avatar-loaded;
                         }
 
-                        TouchArea {
+                        if avatar-touch.has-focus: Rectangle {
+                            border-radius: parent.border-radius;
+                            border-width: 2px;
+                            border-color: MaterialPalette.primary;
+                        }
+
+                        avatar-touch := StateLayerArea {
                             mouse-cursor: pointer;
                             clicked => { root.open-profile(); }
                         }
@@ -427,8 +445,8 @@ export component HomePage inherits Rectangle {
 
                     TintPill {
                         text: Tr.sign-in;
-                        wash: Tint.coral-bg;
-                        ink: Tint.coral-ink;
+                        wash: MaterialPalette.secondary-container;
+                        ink: MaterialPalette.on-secondary-container;
                         clicked => { root.sign-in(); }
                     }
                 }
@@ -520,8 +538,10 @@ export component HomePage inherits Rectangle {
                 has-icon: true;
                 trailing: @image-url("../icons/chevron-down.svg");
                 has-trailing: true;
-                wash: root.genre > 0 ? Tint.coral-bg : MaterialPalette.surface-container;
-                ink: root.genre > 0 ? Tint.coral-ink : MaterialPalette.on-surface;
+                accessible-expandable: true;
+                accessible-expanded: root.genres-open;
+                wash: root.genre > 0 ? MaterialPalette.secondary-container : MaterialPalette.surface-container;
+                ink: root.genre > 0 ? MaterialPalette.on-secondary-container : MaterialPalette.on-surface;
                 inner-height: 40px;
                 clicked => { root.genres-open = !root.genres-open; }
             }
@@ -606,6 +626,7 @@ export component HomePage inherits Rectangle {
 
             VerticalLayout {
                 alignment: center;
+                spacing: Spacing.small;
 
                 // Sized here rather than left to itself: the indicator keeps
                 // itself round by binding its width to its height, and a
@@ -616,16 +637,42 @@ export component HomePage inherits Rectangle {
                     width: 48px;
                     height: 48px;
                 }
+                Text {
+                    text: Tr.loading;
+                    accessible-live-region: polite;
+                    color: MaterialPalette.on-surface-variant;
+                    font-size: Typography.body-medium-size;
+                    horizontal-alignment: center;
+                }
             }
         }
 
-        if !root.loading && root.results.length == 0: EmptyState {
+        if root.load-failed: HorizontalLayout {
+            padding-left: root.page-padding;
+            padding-right: root.page-padding;
+            spacing: Spacing.small;
+            Text {
+                text: root.searching ? Tr.load-search-error : Tr.load-results-error;
+                accessible-live-region: polite;
+                color: MaterialPalette.error;
+                font-size: Typography.body-medium-size;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            QuietButton {
+                text: Tr.retry-load;
+                clicked => { root.retry-load(); }
+            }
+        }
+
+        if !root.load-failed && !root.loading && root.results.length == 0: EmptyState {
             vertical-stretch: 1;
             icon: root.searching ? @image-url("../icons/search.svg") : @image-url("../icons/compass.svg");
             title: root.notice != ""
                 ? root.notice
                 : (root.searching ? Tr.nothing-found : Tr.nothing-here);
-            detail: root.searching ? Tr.nothing-found-hint : "";
+            detail: root.searching && root.notice == "" ? Tr.nothing-found-hint : "";
         }
 
         if root.results.length > 0: grid := ScrollView {
@@ -706,10 +753,9 @@ export component HomePage inherits Rectangle {
                             padding-top: 8px;
                             alignment: start;
 
-                            TintPill {
-                                text: Tr.open-release;
-                                icon: @image-url("../icons/play.svg");
-                                has-icon: true;
+                             TintPill {
+                                 text: Tr.open-release;
+                                 trailing: @image-url("../icons/chevron.svg");
                                 wash: MaterialPalette.primary;
                                 ink: MaterialPalette.on-primary;
                                 inner-height: 48px;
@@ -771,6 +817,14 @@ export component HomePage inherits Rectangle {
                     card: root.results[self.index];
                     width: root.card-width;
                     height: root.card-height;
+                    changed has-focus => {
+                        if self.has-focus {
+                            let top = wall.y + self.y;
+                            let bottom = grid.visible-height - top - self.height;
+                            grid.content-y = clamp(clamp(grid.content-y, min(bottom, -top), -top),
+                                min(0px, grid.visible-height - grid.content-height), 0px);
+                        }
+                    }
                     clicked => { root.open-release(self.index); }
                 }
             }

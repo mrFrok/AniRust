@@ -51,6 +51,7 @@ pub fn open(cx: &Context<'_>, collection: Collection) {
     cx.state.borrow_mut().open = Some(collection);
     cx.window.set_collection_open(true);
     cx.window.set_notice("".into());
+    cx.window.set_results_load_failed(false);
     cx.window.set_results(slint::ModelRc::new(
         VecModel::<crate::ReleaseCard>::default(),
     ));

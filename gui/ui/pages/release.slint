@@ -11,7 +11,7 @@
 // The player itself is injected as this component's child, so the one instance
 // that owns the video texture is declared once, in the window.
 
-import { MaterialPalette, ActionChip } from "@material";
+import { MaterialPalette, ActionChip, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing, Motion } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
@@ -87,7 +87,7 @@ component VideoRow inherits VerticalLayout {
         font-weight: Typography.title-small-weight-em;
     }
 
-    Flickable {
+    videos := Flickable {
         height: 150px;
         interactive: self.content-width > self.width;
         content-width: row.preferred-width;
@@ -96,8 +96,16 @@ component VideoRow inherits VerticalLayout {
             spacing: Spacing.small;
             alignment: start;
 
-            for item[index] in root.items: Rectangle {
+            for item[index] in root.items: video-card := Rectangle {
                 width: 192px;
+                forward-focus: touch;
+                accessible-role: button;
+                accessible-label: item.title;
+                accessible-description: item.detail;
+                accessible-action-default => { root.picked(index); }
+                border-radius: Shape.medium;
+                border-width: touch.has-focus ? 2px : 0px;
+                border-color: MaterialPalette.primary;
 
                 VerticalLayout {
                     spacing: Spacing.hair;
@@ -142,8 +150,16 @@ component VideoRow inherits VerticalLayout {
                     }
                 }
 
-                touch := TouchArea {
+                touch := StateLayerArea {
                     mouse-cursor: pointer;
+                    changed has-focus => {
+                        if self.has-focus && videos.interactive {
+                            let left = -video-card.x;
+                            let right = videos.width - video-card.x - video-card.width;
+                            videos.content-x = clamp(clamp(videos.content-x, min(right, left), left),
+                                videos.width - videos.content-width, 0px);
+                        }
+                    }
                     clicked => { root.picked(index); }
                 }
             }
@@ -161,13 +177,24 @@ component Rating inherits HorizontalLayout {
     property <int> hovered: 0;
 
     alignment: center;
-    spacing: 0px;
+    accessible-role: radio-group;
+    accessible-label: Tr.your-rating;
 
     for i in 5: Rectangle {
-        width: 30px;
-        height: 36px;
+        width: Spacing.icon-button;
+        height: Spacing.icon-button;
+        forward-focus: touch;
+        accessible-role: radio-button;
+        accessible-label: Tr.rating-label(i + 1);
+        accessible-checkable: true;
+        accessible-checked: root.vote == i + 1;
+        accessible-action-default => { root.clicked(i + 1); }
+        border-radius: Shape.small;
+        border-width: touch.has-focus ? 2px : 0px;
+        border-color: MaterialPalette.primary;
 
         Text {
+            accessible-role: none;
             // A filled star means a vote; an empty one is a choice still to
             // be made. Five grey filled stars read as five out of five.
             text: (root.hovered > 0 ? i < root.hovered : i < root.vote) ? "★" : "☆";
@@ -181,7 +208,7 @@ component Rating inherits HorizontalLayout {
                 : MaterialPalette.on-surface-variant;
         }
 
-        touch := TouchArea {
+        touch := StateLayerArea {
             mouse-cursor: pointer;
             changed has-hover => {
                 if (self.has-hover) { root.hovered = i + 1; }
@@ -210,6 +237,8 @@ export component ReleasePage inherits Rectangle {
     in property <image> backdrop;
     in property <bool> backdrop-loaded: false;
     in property <bool> loading: false;
+    in property <string> load-error;
+    callback retry-load();
 
     in property <[PickerOption]> dubbers;
     in property <int> dubber: 0;
@@ -347,10 +376,9 @@ export component ReleasePage inherits Rectangle {
                     }
                 }
 
-                // The title lives in the hero while the release is being
-                // looked at; up here it would be said twice on one screen.
+                // While playing, keep a compact title in the toolbar.
                 Text {
-                    visible: root.playing || root.narrow;
+                    visible: root.playing;
                     text: root.title;
                     color: MaterialPalette.on-surface;
                     font-size: Typography.title-medium-size;
@@ -360,7 +388,7 @@ export component ReleasePage inherits Rectangle {
                     overflow: elide;
                 }
 
-                if !root.playing && !root.narrow: Rectangle {
+                if !root.playing: Rectangle {
                     horizontal-stretch: 1;
                     background: transparent;
                 }
@@ -372,6 +400,7 @@ export component ReleasePage inherits Rectangle {
                         icon: root.favourite ? @image-url("../icons/heart-filled.svg") : @image-url("../icons/heart.svg");
                         tooltip: root.favourite ? Tr.remove-from-favourites : Tr.add-to-favourites;
                         active: root.favourite;
+                        checkable: root.signed-in;
                         clicked => {
                             if (root.signed-in) { root.toggle-favourite(); } else { root.sign-in(); }
                         }
@@ -396,6 +425,7 @@ export component ReleasePage inherits Rectangle {
                     Dropdown {
                         width: 200px;
                         height: 44px;
+                        label: Tr.release-list;
                         model: [
                             { label: Tr.not-in-list },
                             { label: Tr.list-watching },
@@ -442,6 +472,28 @@ export component ReleasePage inherits Rectangle {
                 width: page.width;
                 padding: root.theatre ? 0px : Spacing.base;
                 spacing: root.theatre ? 0px : Spacing.base;
+
+                if !root.theatre && !root.playing && root.title != "": VerticalLayout {
+                    spacing: Spacing.tight;
+                    alignment: start;
+
+                    Text {
+                        text: root.title;
+                        color: MaterialPalette.on-surface;
+                        font-size: title-measure.font-size;
+                        font-weight: title-measure.font-weight;
+                        wrap: word-wrap;
+                        min-height: title-measure.preferred-height;
+                    }
+
+                    if root.original-title != "" && root.original-title != root.title: Text {
+                        text: root.original-title;
+                        color: MaterialPalette.on-surface-variant;
+                        font-size: original-title-measure.font-size;
+                        wrap: word-wrap;
+                        min-height: original-title-measure.preferred-height;
+                    }
+                }
 
                 // ---- the picture, and what to play beside it ------------
                 //
@@ -511,10 +563,14 @@ export component ReleasePage inherits Rectangle {
                         // bright still. Neutral black, not a colour wash: the
                         // poster is the only colourful thing here.
                         Rectangle {
-                            background: @linear-gradient(180deg, #00000000 22%, #000000B8 68%, #000000F2 100%);
+                            background: @linear-gradient(180deg, #0000009E 0%, #000000C2 45%, #000000F2 100%);
                         }
 
                         HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: 100%;
+                            height: 100%;
                             padding: 28px;
                             spacing: 24px;
 
@@ -522,7 +578,7 @@ export component ReleasePage inherits Rectangle {
                             // words beside it, which is what makes the two
                             // read as one block rather than as a picture
                             // parked in a corner.
-                            if !root.narrow && self.height > 280px: VerticalLayout {
+                             if self.width >= 640px && self.height > 280px: VerticalLayout {
                                 alignment: end;
                                 vertical-stretch: 1;
 
@@ -541,22 +597,6 @@ export component ReleasePage inherits Rectangle {
                                 vertical-stretch: 1;
                                 alignment: end;
                                 spacing: 8px;
-
-                                Text {
-                                    text: root.title;
-                                    color: #FFFFFF;
-                                    font-size: root.narrow ? 24px : 32px;
-                                    font-weight: 600;
-                                    wrap: word-wrap;
-                                    max-lines: 2;
-                                }
-
-                                if root.original-title != "": Text {
-                                    text: root.original-title;
-                                    color: #FFFFFFB8;
-                                    font-size: Typography.body-medium-size;
-                                    overflow: elide;
-                                }
 
                                 HorizontalLayout {
                                     spacing: 10px;
@@ -606,15 +646,13 @@ export component ReleasePage inherits Rectangle {
                                         clicked => { root.play-episode(root.first-episode); }
                                     }
 
-                                    // Nothing to start yet. It keeps the
-                                    // button's place and says why, rather
-                                    // than leaving the still bare.
-                                    if root.first-episode == 0: TintPill {
+                                    if root.first-episode == 0 && root.load-error == "": Text {
                                         text: root.loading ? Tr.loading : Tr.nothing-to-play;
-                                        enabled: false;
-                                        wash: MaterialPalette.surface-container-high;
-                                        ink: MaterialPalette.on-surface-variant;
-                                        inner-height: 52px;
+                                        accessible-live-region: polite;
+                                        color: #FFFFFFD9;
+                                        font-size: Typography.body-medium-size;
+                                        vertical-alignment: center;
+                                        min-height: Spacing.touch-target;
                                     }
                                 }
                             }
@@ -623,6 +661,9 @@ export component ReleasePage inherits Rectangle {
                 }
 
                     if !root.narrow && !root.theatre: EpisodePicker {
+                        loading: root.loading;
+                        load-error: root.load-error;
+                        retry-load => { root.retry-load(); }
                     width: root.picker-width;
                     dubbers: root.dubbers;
                     dubber: root.dubber;
@@ -644,6 +685,9 @@ export component ReleasePage inherits Rectangle {
 
                 // On a narrow window the list sits under the picture.
                 if root.narrow && !root.theatre && root.watchable: EpisodePicker {
+                    loading: root.loading;
+                    load-error: root.load-error;
+                    retry-load => { root.retry-load(); }
                     height: 420px;
                     dubbers: root.dubbers;
                     dubber: root.dubber;
@@ -681,7 +725,7 @@ export component ReleasePage inherits Rectangle {
                 }
 
                 // ---- the release itself ----------------------------------
-                if !root.theatre: HorizontalLayout {
+                if !root.theatre && root.title != "": HorizontalLayout {
                         spacing: Spacing.base;
                         alignment: start;
 
@@ -707,7 +751,7 @@ export component ReleasePage inherits Rectangle {
                             // One line of facts, the score first and the
                             // only one in full colour.
                             HorizontalLayout {
-                                visible: root.playing;
+                                visible: root.playing || !root.watchable;
                                 spacing: Spacing.small;
                                 alignment: start;
 
@@ -832,6 +876,23 @@ export component ReleasePage inherits Rectangle {
                     }
             }
         }
+    }
+
+    title-measure := Text {
+        visible: false;
+        width: max(1px, page.width - 2 * Spacing.base);
+        text: root.title;
+        font-size: root.narrow ? 24px : 32px;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+
+    original-title-measure := Text {
+        visible: false;
+        width: title-measure.width;
+        text: root.original-title;
+        font-size: Typography.body-medium-size;
+        wrap: word-wrap;
     }
 
     // The description as it wraps in its column — the page's width, less its

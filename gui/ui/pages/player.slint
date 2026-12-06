@@ -224,7 +224,10 @@ export component PlayerPage inherits Rectangle {
     /// outside so a key can open one, and a screenshot can show one.
     in-out property <string> sheet: "";
     /// Chrome stays put while a sheet is up, or the sheet would be orphaned.
-    property <bool> chrome-pinned: root.sheet != "" || root.state != "playing";
+    property <bool> chrome-pinned: root.sheet != "" || root.state != "playing"
+        || close-control.has-focus || position-control.has-focus || volume-control.has-focus
+        || play-control.has-focus || mute-control.has-focus || picture-control.has-focus
+        || settings-control.has-focus || fullscreen-control.has-focus;
     /// The sharpness the simple row shows: 0 off, 1 the shaders, 2 the most
     /// this machine does — the network when it is there, A+A at max when not.
     property <int> sharpness: root.neural-upscale && root.neural-ready && root.upscale == 4 && root.upscale-quality == 3 ? 3
@@ -252,21 +255,23 @@ export component PlayerPage inherits Rectangle {
         visible: root.has-video;
     }
 
-    Text {
-        // "Nothing playing" only when nothing is: mpv says playing as soon as
-        // the file is open, and the first picture can be a while behind it —
-        // longer still while the networks warm up.
-        text: root.state == "buffering" ? Tr.buffering
-            : root.state == "ended" ? Tr.ended
-            : root.state == "idle" ? Tr.idle
-            : Tr.loading;
-        color: #FFFFFFB3;
-        font-size: Typography.body-large-size;
-        visible: !root.hint-showing && (!root.has-video || root.waiting);
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        width: 100%;
-        height: 100%;
+    if !root.hint-showing && (!root.has-video || root.waiting): Rectangle {
+        width: waiting-label.preferred-width + 2 * Spacing.base;
+        height: Spacing.touch-target;
+        border-radius: Shape.medium;
+        background: #000000E0;
+
+        waiting-label := Text {
+            text: root.state == "buffering" ? Tr.buffering
+                : root.state == "ended" ? Tr.ended
+                : root.state == "idle" ? Tr.idle
+                : Tr.loading;
+            accessible-live-region: polite;
+            color: #FFFFFF;
+            font-size: Typography.body-large-size;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
     // The chrome hides itself once the picture is running, whether or not the
@@ -276,7 +281,7 @@ export component PlayerPage inherits Rectangle {
     changed state => { root.wake(); }
     changed paused => { root.wake(); }
 
-    function wake() {
+    public function wake() {
         root.chrome-visible = true;
         linger.running = false;
         linger.running = true;
@@ -402,14 +407,20 @@ export component PlayerPage inherits Rectangle {
     // the picture sits in the bottom row, beside the time it acts on.
     Rectangle {
         y: 0;
-        height: 96px;
+        height: Spacing.touch-target + 2 * Spacing.small;
         width: 100%;
-        background: @linear-gradient(180deg, #00000099 0%, #00000000 100%);
+        background: #000000CC;
         opacity: root.chrome-visible ? 1.0 : 0.0;
         // Opacity alone leaves a bar in the hit-test tree, so an invisible
         // one would still swallow clicks.
-        visible: self.opacity > 0.01;
+        visible: root.chrome-visible || self.opacity > 0.01;
         animate opacity { duration: Motion.enter-duration; easing: Motion.enter; }
+
+        Rectangle {
+            y: parent.height;
+            height: Spacing.comfortable;
+            background: @linear-gradient(180deg, #000000CC 0%, #00000000 100%);
+        }
 
         HorizontalLayout {
             y: Spacing.small;
@@ -418,13 +429,11 @@ export component PlayerPage inherits Rectangle {
             padding-right: Spacing.base;
             spacing: Spacing.small;
 
-            IconButton {
+            close-control := IconButton {
                 icon: root.theatre || root.local-file
                     ? @image-url("../icons/back.svg")
                     : @image-url("../icons/close.svg");
-                accessible-role: button;
                 accessible-label: root.theatre || root.local-file ? Tr.back : Tr.close;
-                accessible-action-default => { self.clicked(); }
                 clicked => {
                     if (root.theatre && !root.local-file) { root.toggle-theatre(); } else { root.close(); }
                 }
@@ -508,10 +517,16 @@ export component PlayerPage inherits Rectangle {
         y: parent.height - self.height;
         height: root.transport-height;
         width: 100%;
-        background: @linear-gradient(0deg, #000000B3 0%, #00000000 100%);
+        background: #000000CC;
         opacity: root.chrome-visible ? 1.0 : 0.0;
-        visible: self.opacity > 0.01;
+        visible: root.chrome-visible || self.opacity > 0.01;
         animate opacity { duration: Motion.enter-duration; easing: Motion.enter; }
+
+        Rectangle {
+            y: -self.height;
+            height: Spacing.comfortable;
+            background: @linear-gradient(0deg, #000000CC 0%, #00000000 100%);
+        }
 
         VerticalLayout {
             padding-left: Spacing.base;
@@ -545,7 +560,10 @@ export component PlayerPage inherits Rectangle {
                 }
             }
 
-            SeekBar {
+            position-control := SeekBar {
+                accessible-label: Tr.playback-position;
+                accessible-description: root.position-text + " / " + root.duration-text;
+                enabled: root.has-video;
                 position: root.progress;
                 buffered: root.buffered;
                 seek(fraction) => { root.seek-fraction(fraction); }
@@ -556,43 +574,41 @@ export component PlayerPage inherits Rectangle {
                 height: Spacing.touch-target;
                 spacing: Spacing.hair;
 
-                IconButton {
+                play-control := IconButton {
                     icon: root.paused
                         ? @image-url("../icons/play.svg")
                         : @image-url("../icons/pause.svg");
-                    size: 24px;
-                    accessible-role: button;
                     accessible-label: root.paused ? Tr.play : Tr.pause;
-                    accessible-action-default => { root.toggle-pause(); }
                     clicked => { root.toggle-pause(); }
                 }
 
                 if root.has-next: IconButton {
                     icon: @image-url("../icons/next-episode.svg");
                     size: 22px;
-                    accessible-role: button;
                     accessible-label: Tr.next-episode;
-                    accessible-action-default => { root.next-episode(); }
                     clicked => { root.next-episode(); }
                 }
 
                 // The speaker mutes, the bar beside it sets the level, up to
                 // 150 % as mpv amplifies. The figure shows as a hint when it
                 // changes, so it needs no label of its own here.
-                IconButton {
+                mute-control := IconButton {
                     icon: root.muted || root.volume == 0
                         ? @image-url("../icons/volume-off.svg")
                         : root.volume < 50
                             ? @image-url("../icons/volume-low.svg")
                             : @image-url("../icons/volume.svg");
                     size: 22px;
+                    accessible-label: root.muted ? Tr.unmute : Tr.mute;
                     clicked => { root.toggle-muted(); }
                 }
 
                 VerticalLayout {
                     alignment: center;
 
-                    SeekBar {
+                    volume-control := SeekBar {
+                        accessible-label: Tr.player-volume;
+                        maximum: 150;
                         width: root.width >= 660px ? 88px : 56px;
                         position: root.muted ? 0.0 : root.volume / 150;
                         buffered: 100 / 150;
@@ -604,22 +620,22 @@ export component PlayerPage inherits Rectangle {
 
                 Rectangle { horizontal-stretch: 1; }
 
-                IconButton {
+                picture-control := IconButton {
                     icon: @image-url("../icons/sparkle.svg");
                     size: 22px;
                     tint: root.enhancing ? MaterialPalette.primary : #FFFFFF;
-                    accessible-role: button;
                     accessible-label: Tr.picture-sheet;
-                    accessible-action-default => { self.clicked(); }
+                    accessible-expandable: true;
+                    accessible-expanded: root.sheet == "anime4k";
                     clicked => { root.sheet = root.sheet == "anime4k" ? "" : "anime4k"; }
                 }
 
-                IconButton {
+                settings-control := IconButton {
                     icon: @image-url("../icons/settings.svg");
                     size: 22px;
-                    accessible-role: button;
                     accessible-label: Tr.settings;
-                    accessible-action-default => { self.clicked(); }
+                    accessible-expandable: true;
+                    accessible-expanded: root.sheet == "settings";
                     clicked => { root.sheet = root.sheet == "settings" ? "" : "settings"; }
                 }
 
@@ -631,14 +647,20 @@ export component PlayerPage inherits Rectangle {
                         ? @image-url("../icons/collapse.svg")
                         : @image-url("../icons/expand.svg");
                     size: 22px;
+                    accessible-label: Tr.player-theatre;
+                    accessible-checkable: true;
+                    accessible-checked: root.theatre;
                     clicked => { root.toggle-theatre(); }
                 }
 
-                IconButton {
+                fullscreen-control := IconButton {
                     icon: root.fullscreen
                         ? @image-url("../icons/fullscreen-exit.svg")
                         : @image-url("../icons/fullscreen.svg");
                     size: 22px;
+                    accessible-label: Tr.player-fullscreen;
+                    accessible-checkable: true;
+                    accessible-checked: root.fullscreen;
                     clicked => { root.toggle-fullscreen(); }
                 }
             }
@@ -706,6 +728,7 @@ export component PlayerPage inherits Rectangle {
                         IconButton {
                             icon: @image-url("../icons/close.svg");
                             size: 20px;
+                            accessible-label: Tr.close;
                             clicked => { root.sheet = ""; }
                         }
                     }

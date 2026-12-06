@@ -5,11 +5,12 @@
 // Unlike the player's chrome, these sit on a surface rather than on video, so
 // they use the palette properly instead of translucent white.
 
-import { MaterialPalette, IconButton, ScrollView } from "@material";
+import { MaterialPalette, IconButton, ScrollView, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing, Motion } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
 import { PickerOption, EpisodeItem } from "../structs.slint";
+import { QuietButton } from "quiet-button.slint";
 
 /// A dropdown over a list of options.
 ///
@@ -43,7 +44,7 @@ export component Dropdown inherits Rectangle {
     border-radius: Shape.full;
     border-width: keys.has-focus || root.popup-focused ? 1.5px : 1px;
     border-color: keys.has-focus || root.popup-focused
-        ? MaterialPalette.primary : MaterialPalette.outline-variant;
+        ? MaterialPalette.primary : root.enabled ? MaterialPalette.outline : MaterialPalette.outline-variant;
     background: touch.has-hover
         ? MaterialPalette.surface-container-high
         : MaterialPalette.surface-container;
@@ -194,7 +195,8 @@ export component Dropdown inherits Rectangle {
 
                                 Text {
                                     text: detail(option);
-                                    color: MaterialPalette.on-surface-variant;
+                                    color: index == root.highlighted ? MaterialPalette.on-secondary-container
+                                        : MaterialPalette.on-surface-variant;
                                     font-size: Typography.label-medium-size;
                                     vertical-alignment: center;
                                 }
@@ -242,6 +244,7 @@ export component EpisodeRow inherits Rectangle {
         triggered => { self.running = false; }
     }
     callback toggle-watched();
+    callback focus-entered();
 
     /// Under the pointer, counting the row's own buttons. The row's touch area
     /// sits beneath them, so on its own it lets go exactly when the pointer
@@ -269,6 +272,9 @@ export component EpisodeRow inherits Rectangle {
             width: 40px;
             height: 40px;
             border-radius: 20px;
+            border-width: play-touch.has-focus ? 2px : 0px;
+            border-color: root.playing ? MaterialPalette.on-primary : MaterialPalette.primary;
+            forward-focus: play-touch;
             background: root.playing ? MaterialPalette.primary
                 : touch.has-hover ? MaterialPalette.surface-container-highest
                 : MaterialPalette.surface-container;
@@ -285,8 +291,9 @@ export component EpisodeRow inherits Rectangle {
                 y: (parent.height - self.height) / 2;
             }
 
-            play-touch := TouchArea {
+            play-touch := StateLayerArea {
                 mouse-cursor: pointer;
+                changed has-focus => { if self.has-focus { root.focus-entered(); } }
                 clicked => { root.clicked(); }
             }
         }
@@ -308,7 +315,7 @@ export component EpisodeRow inherits Rectangle {
                 text: root.playing ? Tr.playing-now : root.episode.resume-at != ""
                     ? Tr.resume-from + " " + root.episode.resume-at
                     : root.episode.filler ? Tr.filler : root.episode.name;
-                color: MaterialPalette.on-surface-variant;
+                color: root.playing ? MaterialPalette.on-secondary-container : MaterialPalette.on-surface-variant;
                 font-size: Typography.label-small-size;
                 overflow: elide;
             }
@@ -320,6 +327,10 @@ export component EpisodeRow inherits Rectangle {
         Rectangle {
             width: 40px;
             background: transparent;
+            border-radius: Shape.small;
+            border-width: download-touch.has-focus ? 2px : 0px;
+            border-color: MaterialPalette.primary;
+            forward-focus: download-touch;
             accessible-role: button;
             accessible-label: Tr.download-episode + " " + root.episode.position;
             accessible-action-default => { root.download(); feedback.running = true; }
@@ -342,8 +353,9 @@ export component EpisodeRow inherits Rectangle {
                 y: (parent.height - self.height) / 2;
             }
 
-            download-touch := TouchArea {
+            download-touch := StateLayerArea {
                 mouse-cursor: pointer;
+                changed has-focus => { if self.has-focus { root.focus-entered(); } }
                 clicked => { root.download(); feedback.running = true; }
             }
         }
@@ -354,8 +366,13 @@ export component EpisodeRow inherits Rectangle {
         // target, so ticking an episode does not also start it.
         Rectangle {
             width: 40px;
-            accessible-role: button;
-            accessible-label: root.episode.watched ? Tr.unmark-watched : Tr.mark-watched;
+            border-radius: Shape.small;
+            border-width: tick.has-focus ? 2px : 0px;
+            border-color: MaterialPalette.primary;
+            forward-focus: tick;
+            accessible-role: checkbox;
+            accessible-label: (root.episode.watched ? Tr.unmark-watched : Tr.mark-watched)
+                + " · " + Tr.episode + " " + root.episode.position;
             accessible-checkable: true;
             accessible-checked: root.episode.watched;
             accessible-action-default => { root.toggle-watched(); }
@@ -378,8 +395,9 @@ export component EpisodeRow inherits Rectangle {
                 height: 100%;
             }
 
-            tick := TouchArea {
+            tick := StateLayerArea {
                 mouse-cursor: pointer;
+                changed has-focus => { if self.has-focus { root.focus-entered(); } }
                 clicked => { root.toggle-watched(); }
             }
         }
@@ -400,6 +418,10 @@ export component EpisodeRow inherits Rectangle {
 /// because the screen places it in two different spots depending on how much
 /// room there is.
 export component EpisodePicker inherits VerticalLayout {
+    in property <bool> loading;
+    in property <string> load-error;
+    callback retry-load();
+
     in property <[PickerOption]> dubbers;
     in property <int> dubber: 0;
     in property <[PickerOption]> sources;
@@ -462,7 +484,10 @@ export component EpisodePicker inherits VerticalLayout {
             Dropdown {
                 model: root.dubbers;
                 current: root.dubber;
-                placeholder: Tr.loading;
+                label: Tr.voice-overs;
+                enabled: root.dubbers.length > 1;
+                placeholder: root.loading ? Tr.loading
+                    : root.load-error == "release" || root.load-error == "dubbers" ? "—" : Tr.no-dubbers;
                 selected(index) => { root.select-dubber(index); }
             }
         }
@@ -480,6 +505,8 @@ export component EpisodePicker inherits VerticalLayout {
             Dropdown {
                 model: root.sources;
                 current: root.source;
+                label: Tr.source;
+                enabled: root.sources.length > 1;
                 placeholder: Tr.loading;
                 selected(index) => { root.select-source(index); }
             }
@@ -498,19 +525,10 @@ export component EpisodePicker inherits VerticalLayout {
             horizontal-stretch: 1;
         }
 
-        // A quiet coral label rather than a button: it belongs to the
-        // heading, it does not compete with the list.
-        if root.episodes.length > 0: Text {
+        // The bulk action stays secondary to playing an episode.
+        if root.episodes.length > 0: QuietButton {
             text: root.all-watched ? Tr.unmark-all : Tr.mark-all-watched;
-            color: MaterialPalette.primary;
-            font-size: Typography.label-large-size;
-            font-weight: 500;
-            vertical-alignment: center;
-
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.toggle-all-watched(); }
-            }
+            clicked => { root.toggle-all-watched(); }
         }
 
     }
@@ -518,6 +536,26 @@ export component EpisodePicker inherits VerticalLayout {
     /// Height of one row plus the gap under it, which is what turns an index
     /// into a distance down the list.
     property <length> row-pitch: 50px;
+
+    if root.load-error != "": VerticalLayout {
+        spacing: Spacing.small;
+        Text {
+            text: root.load-error == "sources" ? Tr.load-sources-error
+                : root.load-error == "episodes" ? Tr.load-episodes-error
+                : root.load-error == "dubbers" ? Tr.load-dubbers-error : Tr.load-release-error;
+            accessible-live-region: polite;
+            color: MaterialPalette.error;
+            font-size: Typography.body-medium-size;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            alignment: start;
+            QuietButton {
+                text: Tr.retry-load;
+                clicked => { root.retry-load(); }
+            }
+        }
+    }
 
     // A viewer who resumes episode 30 should not have to scroll to it. Assigned
     // when the episode changes rather than bound to it, so scrolling by hand
@@ -545,9 +583,14 @@ export component EpisodePicker inherits VerticalLayout {
             spacing: Spacing.hair;
             alignment: start;
 
-            for item in root.episodes: EpisodeRow {
+            for item in root.episodes: row := EpisodeRow {
                 episode: item;
                 playing: item.position == root.current;
+                focus-entered => {
+                    let bottom = episodes-view.visible-height - row.y - row.height;
+                    episodes-view.content-y = clamp(clamp(episodes-view.content-y, min(bottom, -row.y), -row.y),
+                        min(0px, episodes-view.visible-height - episodes-view.content-height), 0px);
+                }
                 clicked => { root.play-episode(item.position); }
                 download => { root.download-episode(item.position); }
                 toggle-watched => { root.toggle-watched(item.position); }

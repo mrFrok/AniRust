@@ -10,12 +10,11 @@
 
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing, Motion } from "../globals/shape.slint";
+import { StateLayerArea } from "@material";
 
 /// A flat icon button.
 ///
-/// No background: over video, a circle behind every glyph turns the overlay
-/// into clutter. Hover and press are carried by opacity and a slight scale,
-/// which stay legible over any frame.
+/// The glyph stays flat over the video, with a border for keyboard focus.
 export component IconButton inherits Rectangle {
     in property <image> icon;
     in property <length> size: 24px;
@@ -23,6 +22,7 @@ export component IconButton inherits Rectangle {
     /// Colour of the glyph. Used to signal that a feature is live, not just
     /// available.
     in property <color> tint: #FFFFFF;
+    out property <bool> has-focus: touch.has-focus;
     callback clicked;
 
     /// Hit area, independent of the glyph.
@@ -36,11 +36,17 @@ export component IconButton inherits Rectangle {
     width: root.box;
     height: root.box;
     background: transparent;
+    forward-focus: touch;
+    border-radius: Shape.small;
+    border-width: touch.has-focus ? 2px : 0px;
+    border-color: #FFFFFF;
+    accessible-role: button;
+    accessible-action-default => { root.clicked(); }
 
     // Animated on root rather than on the image: Slint only animates
     // properties of the element declaring the animation.
     property <length> glyph: touch.pressed ? root.size * 0.86 : root.size;
-    animate glyph { duration: Motion.spring-duration; easing: Motion.spring; }
+    animate glyph { duration: Motion.standard-duration; easing: Motion.standard; }
 
     image := Image {
         source: root.icon;
@@ -55,7 +61,8 @@ export component IconButton inherits Rectangle {
         animate opacity { duration: Motion.standard-duration; easing: Motion.standard; }
     }
 
-    touch := TouchArea {
+    touch := StateLayerArea {
+        color: transparent;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -70,6 +77,10 @@ export component IconButton inherits Rectangle {
 export component SeekBar inherits Rectangle {
     in property <float> position;     // 0..1
     in property <float> buffered;     // 0..1
+    in property <float> maximum: 100;
+    in property <float> step: 5;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: keys.has-focus;
     /// The bar asks for a change on every pointer move instead of once on
     /// release: for loudness, where a change is cheap. A seek is a restart of
     /// the whole video pipeline, so it waits for the release.
@@ -83,8 +94,51 @@ export component SeekBar inherits Rectangle {
     /// showing the place being left behind.
     callback scrubbing(bool);
 
-    height: 24px;
+    height: 32px;
     background: transparent;
+    forward-focus: keys;
+    border-radius: Shape.small;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: #FFFFFF;
+    accessible-role: slider;
+    accessible-enabled: root.enabled;
+    accessible-value: round(root.shown * root.maximum);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-increment => { root.adjust(root.shown * root.maximum + root.step); }
+    accessible-action-decrement => { root.adjust(root.shown * root.maximum - root.step); }
+    accessible-action-set-value(value) => {
+        if value.is-float() { root.adjust(value.to-float()); }
+    }
+
+    function adjust(value: float) {
+        if !root.enabled { return; }
+        let fraction = clamp(value / root.maximum, 0.0, 1.0);
+        if !root.live-update {
+            root.pending-ticks = 0;
+            root.pending = fraction;
+        }
+        root.seek(fraction);
+    }
+
+    keys := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Home { root.adjust(0); return accept; }
+            if event.text == Key.End { root.adjust(root.maximum); return accept; }
+            if event.text == Key.LeftArrow || event.text == Key.DownArrow {
+                root.adjust(root.shown * root.maximum - root.step);
+                return accept;
+            }
+            if event.text == Key.RightArrow || event.text == Key.UpArrow {
+                root.adjust(root.shown * root.maximum + root.step);
+                return accept;
+            }
+            reject
+        }
+    }
 
     private property <bool> dragging: false;
     private property <float> drag-position: 0.0;
@@ -130,14 +184,14 @@ export component SeekBar inherits Rectangle {
         height: root.bar-height;
         width: 100%;
         border-radius: self.height / 2;
-        background: #FFFFFF40;
+        background: #FFFFFF59;
 
         Rectangle {
             x: 0;
             width: parent.width * clamp(root.buffered, 0.0, 1.0);
             height: 100%;
             border-radius: self.height / 2;
-            background: #FFFFFF66;
+            background: #FFFFFF99;
         }
 
         Rectangle {
@@ -166,6 +220,7 @@ export component SeekBar inherits Rectangle {
     }
 
     touch := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
 
         pointer-event(event) => {
@@ -212,6 +267,7 @@ export component SettingChip inherits Rectangle {
     /// red once chosen.
     in property <bool> heavy: false;
     callback clicked;
+    forward-focus: touch;
     accessible-role: button;
     accessible-label: root.label;
     accessible-checkable: true;
@@ -221,8 +277,8 @@ export component SettingChip inherits Rectangle {
     height: 36px;
     width: row.preferred-width;
     border-radius: Shape.small;
-    border-width: root.selected ? 0px : 1px;
-    border-color: #FFFFFF2E;
+    border-width: touch.has-focus ? 2px : root.selected ? 0px : 1px;
+    border-color: touch.has-focus ? (root.selected && !root.heavy ? #17538E : #A9D7FF) : #FFFFFF60;
 
     // Chosen reads as a light chip with dark text: unmistakable on video,
     // and no colour spent on it.
@@ -259,7 +315,7 @@ export component SettingChip inherits Rectangle {
         }
     }
 
-    touch := TouchArea {
+    touch := StateLayerArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }

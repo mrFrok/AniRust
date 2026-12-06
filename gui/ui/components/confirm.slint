@@ -2,10 +2,12 @@
 //
 // A question asked before something that is a nuisance to undo.
 
-import { MaterialPalette, FilledButton, TextButton } from "@material";
+import { MaterialPalette } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
+import { QuietButton } from "quiet-button.slint";
+import { TintPill } from "ui-kit.slint";
 
 export component ConfirmSheet inherits Rectangle {
     in property <string> title;
@@ -15,14 +17,21 @@ export component ConfirmSheet inherits Rectangle {
     in property <string> status;
     in property <string> dismiss-label: Tr.cancel;
     in property <bool> dismissible: true;
+    in property <bool> destructive: false;
 
     callback confirm();
     callback secondary();
     callback dismiss();
 
+    private property <int> secondary-index: root.dismissible ? 1 : 0;
+    private property <int> action-index: root.secondary-index + (root.secondary-action != "" ? 1 : 0);
+    private property <int> action-count: root.action-index + (root.action != "" ? 1 : 0);
+    private property <int> focused-action: 0;
+
     background: #000000A6;
     accessible-role: groupbox;
     accessible-label: root.title;
+    accessible-description: root.text;
 
     TouchArea {
         clicked => {
@@ -30,63 +39,96 @@ export component ConfirmSheet inherits Rectangle {
         }
     }
 
-    Rectangle {
-        width: min(400px, parent.width - 2 * Spacing.comfortable);
-        height: form.preferred-height;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        border-radius: Shape.extra-large;
-        background: MaterialPalette.surface-container-high;
-        drop-shadow-blur: 32px;
-        drop-shadow-color: #00000080;
-
-        TouchArea {}
-
-        form := VerticalLayout {
-            padding: Spacing.comfortable;
-            spacing: Spacing.base;
-            alignment: start;
-
-            Text {
-                text: root.title;
-                color: MaterialPalette.on-surface;
-                font-size: Typography.title-large-size;
-                font-weight: Typography.title-large-weight-em;
-                wrap: word-wrap;
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.dismissible { root.dismiss(); }
+                return accept;
             }
-
-            if root.text != "": Text {
-                text: root.text;
-                color: MaterialPalette.on-surface-variant;
-                font-size: Typography.body-medium-size;
-                wrap: word-wrap;
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                if root.action-count > 0 {
+                    let step = event.text == Key.Backtab || event.modifiers.shift ? -1 : 1;
+                    root.focused-action = Math.mod(root.focused-action + step + root.action-count, root.action-count);
+                }
+                return accept;
             }
+            reject
+        }
 
-            if root.status != "": Text {
-                text: root.status;
-                color: MaterialPalette.on-surface;
-                font-size: Typography.body-medium-size;
-                wrap: word-wrap;
-            }
+        Rectangle {
+            width: min(400px, parent.width - 2 * Spacing.comfortable);
+            height: form.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: Shape.extra-large;
+            background: MaterialPalette.surface-container-high;
+            drop-shadow-blur: 32px;
+            drop-shadow-color: #00000080;
 
-            FlexboxLayout {
-                spacing: Spacing.small;
-                alignment: end;
-                flex-wrap: wrap;
+            TouchArea {}
 
-                if root.dismissible: TextButton {
-                    text: root.dismiss-label;
-                    clicked => { root.dismiss(); }
+            form := VerticalLayout {
+                padding: Spacing.comfortable;
+                spacing: Spacing.base;
+                alignment: start;
+
+                Text {
+                    text: root.title;
+                    color: MaterialPalette.on-surface;
+                    font-size: Typography.title-large-size;
+                    font-weight: Typography.title-large-weight-em;
+                    wrap: word-wrap;
                 }
 
-                if root.secondary-action != "": TextButton {
-                    text: root.secondary-action;
-                    clicked => { root.secondary(); }
+                if root.text != "": Text {
+                    text: root.text;
+                    color: MaterialPalette.on-surface-variant;
+                    font-size: Typography.body-medium-size;
+                    wrap: word-wrap;
                 }
 
-                if root.action != "": FilledButton {
-                    text: root.action;
-                    clicked => { root.confirm(); }
+                if root.status != "": Text {
+                    text: root.status;
+                    accessible-live-region: polite;
+                    color: MaterialPalette.on-surface;
+                    font-size: Typography.body-medium-size;
+                    wrap: word-wrap;
+                }
+
+                FlexboxLayout {
+                    spacing: Spacing.small;
+                    alignment: end;
+
+                    if root.dismissible: QuietButton {
+                        text: root.dismiss-label;
+                        property <bool> current: root.focused-action == 0;
+                        init => { self.focus(); }
+                        changed current => { if self.current { self.focus(); } }
+                        changed has-focus => { if self.has-focus { root.focused-action = 0; } }
+                        clicked => { root.dismiss(); }
+                    }
+
+                    if root.secondary-action != "": QuietButton {
+                        text: root.secondary-action;
+                        property <bool> current: root.focused-action == root.secondary-index;
+                        init => { if !root.dismissible { self.focus(); } }
+                        changed current => { if self.current { self.focus(); } }
+                        changed has-focus => { if self.has-focus { root.focused-action = root.secondary-index; } }
+                        clicked => { root.secondary(); }
+                    }
+
+                    if root.action != "": TintPill {
+                        text: root.action;
+                        wash: root.destructive ? MaterialPalette.error : MaterialPalette.primary;
+                        ink: root.destructive ? MaterialPalette.on-error : MaterialPalette.on-primary;
+                        property <bool> current: root.focused-action == root.action-index;
+                        init => { if root.action-index == 0 { self.focus(); } }
+                        changed current => { if self.current { self.focus(); } }
+                        changed has-focus => { if self.has-focus { root.focused-action = root.action-index; } }
+                        clicked => { root.confirm(); }
+                    }
                 }
             }
         }

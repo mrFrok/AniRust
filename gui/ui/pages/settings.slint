@@ -10,7 +10,7 @@
 // bottom of the profile, where it used to be: a profile is somebody, and
 // settings are not.
 
-import { MaterialPalette, SegmentedButton, FilledButton, OutlineButton, TonalButton, TextButton, Switch, ScrollView } from "@material";
+import { MaterialPalette, SegmentedButton, FilledButton, OutlineButton, TonalButton, TextButton, Switch, ScrollView, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
@@ -163,6 +163,8 @@ component ToggleRow inherits HorizontalLayout {
         // Its own width and no more: a switch stretched across the row is a
         // slider that does not slide.
         Switch {
+            accessible-label: root.title;
+            accessible-description: root.detail;
             width: 50px;
             height: 30px;
             property <bool> wanted: root.on;
@@ -225,6 +227,7 @@ export component SettingsPage inherits Rectangle {
     in property <int> language: 0;
     /// The interface's size: S, M, L, XL.
     in property <int> ui-scale: 1;
+    in property <bool> reduce-motion;
     in property <int> appearance: 0;
     in property <int> accent: 0;
     in property <bool> glass-selected: false;
@@ -290,6 +293,7 @@ export component SettingsPage inherits Rectangle {
     callback flip-notify(int);
     callback select-language(int);
     callback select-ui-scale(int);
+    callback set-reduce-motion(bool);
     callback select-appearance(int);
     callback select-accent(int);
     callback set-compositor-blur(bool);
@@ -942,9 +946,7 @@ export component SettingsPage inherits Rectangle {
 
                     if root.glass-selected && !root.glass-blur-available: RowSeparator {}
 
-                    // Where the compositor cannot blur, the theme is still
-                    // see-through — it is just sharp, and the note says who
-                    // owns the blur rather than pretending the app can do it.
+                    // Describe who controls the blur or the opaque fallback.
                     if root.glass-selected && !root.glass-blur-available: ChoiceRow {
                         title: Tr.window-blur;
                         detail: root.desktop-glass ? Tr.window-blur-desktop
@@ -967,26 +969,24 @@ export component SettingsPage inherits Rectangle {
 
                     RowSeparator {}
 
-                    // The accent: a swatch of each, its own primary colour.
-                    HorizontalLayout {
-                        padding-left: Spacing.base;
-                        padding-right: Spacing.base;
-                        padding-top: 14px;
-                        padding-bottom: 14px;
-                        spacing: Spacing.base;
+                    ToggleRow {
+                        title: Tr.reduce-motion;
+                        detail: Tr.reduce-motion-detail;
+                        on: root.reduce-motion;
+                        flipped(value) => { root.set-reduce-motion(value); }
+                    }
 
-                        Text {
-                            text: Tr.accent;
-                            color: MaterialPalette.on-surface;
-                            font-size: Typography.body-large-size;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
+                    RowSeparator {}
 
-                        HorizontalLayout {
-                            alignment: end;
-                            spacing: Spacing.small;
+                    ChoiceRow {
+                        title: Tr.accent;
 
+                        FlexboxLayout {
+                            accessible-role: radio-group;
+                            accessible-label: Tr.accent;
+                            spacing: Spacing.tight;
+                            alignment: start;
+                            flex-wrap: wrap;
                             for colour[i] in [
                                 Scheme.scheme-of(Accent.coral).light.primary,
                                 Scheme.scheme-of(Accent.violet).light.primary,
@@ -997,14 +997,33 @@ export component SettingsPage inherits Rectangle {
                                 Scheme.scheme-of(Accent.amber).light.primary,
                                 Scheme.scheme-of(Accent.rose).light.primary,
                             ]: Rectangle {
-                                width: 30px;
-                                height: 30px;
-                                border-radius: 15px;
-                                background: colour;
-                                border-width: i == root.accent ? 3px : 0px;
-                                border-color: MaterialPalette.surface;
+                                width: Spacing.control-height;
+                                height: Spacing.control-height;
+                                accessible-role: radio-button;
+                                accessible-label: Tr.accent-label(i);
+                                accessible-checked: i == root.accent;
+                                accessible-checkable: true;
+                                accessible-action-default => { root.select-accent(i); }
+                                forward-focus: swatch-touch;
+                                border-radius: Shape.small;
+                                border-width: swatch-touch.has-focus ? 2px : 0px;
+                                border-color: MaterialPalette.primary;
 
-                                TouchArea {
+                                Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    border-radius: 14px;
+                                    background: colour;
+
+                                    if i == root.accent: Text {
+                                        text: "✓";
+                                        color: white;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        font-size: Typography.body-large-size;
+                                    }
+                                }
+                                swatch-touch := StateLayerArea {
                                     mouse-cursor: pointer;
                                     clicked => { root.select-accent(i); }
                                 }

@@ -230,6 +230,7 @@ pub struct HomeState {
     /// What the grid is a page of, and the page to ask for next; `None`
     /// once the end has been reached or for lists that are not paged.
     more: Option<(Source, i32)>,
+    failed_page: Option<(Source, i32)>,
     /// A further page is on its way.
     loading_more: bool,
 }
@@ -251,6 +252,7 @@ impl HomeState {
     }
 
     pub(crate) fn next_generation(&mut self) -> u64 {
+        self.failed_page = None;
         self.generation += 1;
         self.generation
     }
@@ -288,6 +290,7 @@ pub fn open(
     // Which heading to print is the Slint side's business — that is where both
     // languages live.
     window.set_searching(false);
+    window.set_results_load_failed(false);
     window.set_notice("".into());
     window.set_collection_open(false);
     clear_found(window, state);
@@ -480,8 +483,10 @@ fn load(
     {
         let mut state = state.borrow_mut();
         state.more = None;
+        state.failed_page = None;
         state.loading_more = page > 0;
     }
+    window.set_results_load_failed(false);
     window.set_results_loading_more(page > 0);
     let weak = window.as_weak();
     let state = Rc::clone(state);
@@ -498,7 +503,12 @@ fn load(
             Ok(found) => found,
             Err(error) => {
                 tracing::error!(%error, page, "could not load this list");
-                window.set_results_loading(false);
+                state.borrow_mut().failed_page = Some((next, page));
+                window.set_results_load_failed(true);
+                if page == 0 {
+                    // The cards still visible while loading belong to the previous request.
+                    show(&window, &state, Vec::new(), generation, http);
+                }
                 return;
             }
         };
@@ -529,6 +539,23 @@ fn load(
         }
         state.borrow_mut().more = more.then_some((next, page + 1));
     });
+}
+
+pub fn retry(
+    window: &MainWindow,
+    state: &Rc<RefCell<HomeState>>,
+    client: &Client,
+    http: reqwest::Client,
+) {
+    let (source, page, generation) = {
+        let mut state = state.borrow_mut();
+        let Some((source, page)) = state.failed_page.take() else {
+            return;
+        };
+        (source, page, state.generation)
+    };
+    window.set_results_loading(page == 0);
+    load(window, state, client, http, source, page, generation);
 }
 
 /// The grid was scrolled near its end: the next page, if there is one.

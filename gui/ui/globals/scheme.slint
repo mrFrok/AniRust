@@ -28,20 +28,12 @@ export global Scheme {
     in property <Appearance> appearance: Appearance.system;
     in property <Accent> accent: Accent.coral;
     in property <bool> native-glass: false;
-    /// How much of the desktop the page itself lets through. The whole point
-    /// of the theme is that this is nearly nothing: content sits on opaque
-    /// surfaces, only the space between them is the desktop.
-    private property <float> glass-page: 0.0;
+    // Let the compositor render what sits behind the window. Only raised
+    // surfaces need a dense tint, so the gaps and base surfaces show through.
     private property <float> glass-base: 0.35;
     private property <float> glass-raised: 0.94;
-    // Where the window has its own alpha — Wayland and macOS today — the
-    // window itself is clear and the desktop shows through the page gaps,
-    // blurred by the compositor where it blurs. Where it does not, a clear
-    // background would paint black, so the gradient stands in for it and the
-    // theme stays a dark glass rather than a hole.
-    out property <brush> glass-window: root.native-glass
-        ? @linear-gradient(145deg, #293A4B00 0%, #171D2900 55%, #1E1A2500 100%)
-        : @linear-gradient(145deg, #293A4B 0%, #171D29 55%, #1E1A25 100%);
+    out property <brush> glass-window:
+        @linear-gradient(145deg, #293A4B00 0%, #171D2900 55%, #1E1A2500 100%);
 
     /// Handed to `MaterialPalette.schemes` by the window.
     ///
@@ -62,7 +54,8 @@ export global Scheme {
         root.appearance == Appearance.system ? root.base
         : root.appearance == Appearance.light ? root.both(root.base.light)
         : root.appearance == Appearance.dark ? root.both(root.base.dark)
-        : root.appearance == Appearance.transparent ? root.both(root.glassify(root.base.dark))
+        : root.appearance == Appearance.transparent
+            ? root.both(root.native-glass ? root.glassify(root.base.dark) : root.base.dark)
         : root.both(root.blacken(root.base).dark);
 
     property <MaterialSchemes> base: root.neutral(root.scheme-of(root.accent));
@@ -100,7 +93,7 @@ export global Scheme {
             onError: s.onError,
             errorContainer: s.errorContainer,
             onErrorContainer: s.onErrorContainer,
-            background: s.background.with-alpha(root.glass-page),
+            background: s.background.with-alpha(0),
             onBackground: s.onBackground,
             surface: s.surface.with-alpha(root.glass-base),
             onSurface: s.onSurface,
@@ -145,8 +138,7 @@ export global Scheme {
     /// taken to one graphite ramp, the same whatever the accent. Material
     /// tints its surfaces with the accent; here the posters carry the colour,
     /// and the accent is kept for what is chosen and the one action that
-    /// matters on a screen. Selection is a soft coral wash — the tint the
-    /// phone client gives its chosen pill — rather than a step up the ramp.
+    /// matters on a screen. Selection takes its tint from the chosen accent.
     pure function neutral(s: MaterialSchemes) -> MaterialSchemes {
         return {
             light: {
@@ -157,8 +149,8 @@ export global Scheme {
                 onPrimaryContainer: s.light.onPrimaryContainer,
                 secondary: s.light.secondary,
                 onSecondary: s.light.onSecondary,
-                secondaryContainer: #FBE9EB,
-                onSecondaryContainer: #8E1D26,
+                secondaryContainer: s.light.secondaryContainer,
+                onSecondaryContainer: s.light.onSecondaryContainer,
                 tertiary: s.light.tertiary,
                 onTertiary: s.light.onTertiary,
                 tertiaryContainer: s.light.tertiaryContainer,
@@ -173,7 +165,7 @@ export global Scheme {
                 onSurface: #17171B,
                 surfaceVariant: #EFEFF2,
                 onSurfaceVariant: #66666F,
-                outline: #A9A9B3,
+                outline: #7E7E86,
                 outlineVariant: #ECECF0,
                 shadow: s.light.shadow,
                 scrim: s.light.scrim,
@@ -208,8 +200,8 @@ export global Scheme {
                 onPrimaryContainer: s.dark.onPrimaryContainer,
                 secondary: s.dark.secondary,
                 onSecondary: s.dark.onSecondary,
-                secondaryContainer: #3B2024,
-                onSecondaryContainer: #FFD9DC,
+                secondaryContainer: s.dark.secondaryContainer,
+                onSecondaryContainer: s.dark.onSecondaryContainer,
                 tertiary: s.dark.tertiary,
                 onTertiary: s.dark.onTertiary,
                 tertiaryContainer: s.dark.tertiaryContainer,
@@ -223,8 +215,8 @@ export global Scheme {
                 surface: #1C1C1E,
                 onSurface: #F2F2F3,
                 surfaceVariant: #2A2A2E,
-                onSurfaceVariant: #A5A5AD,
-                outline: #73737C,
+                onSurfaceVariant: #B3B3BC,
+                outline: #919199,
                 outlineVariant: #2E2E33,
                 shadow: s.dark.shadow,
                 scrim: s.dark.scrim,
@@ -317,20 +309,20 @@ export global Scheme {
     }
 
     /// Anixart's coral, the red the phone client signs its buttons and
-    /// selected tabs with. The tone is a shade deeper than the phone's own
-    /// #FF4B55 so that white on it clears 4.5:1.
+    /// selected tabs with. The light tone also reads as text on the strongest
+    /// surface; the dark tone is bright enough for a tinted glass surface.
     property <MaterialSchemes> coral-scheme: {
         light: {
-            primary: #DC3540,
-            surfaceTint: #DC3540,
+            primary: #BF2E38,
+            surfaceTint: #BF2E38,
             onPrimary: #FFFFFF,
             primaryContainer: #FDEBEE,
             onPrimaryContainer: #5A0A10,
-            secondary: #A85C62,
+            secondary: #965257,
             onSecondary: #FFFFFF,
             secondaryContainer: #FBE9EB,
             onSecondaryContainer: #4A1317,
-            tertiary: #B26A00,
+            tertiary: #945800,
             onTertiary: #FFFFFF,
             tertiaryContainer: #FFF1D6,
             onTertiaryContainer: #3D2600,
@@ -372,8 +364,8 @@ export global Scheme {
             surfaceContainerHighest: #E5E5EA,
         },
         dark: {
-            primary: #FF7A80,
-            surfaceTint: #FF7A80,
+            primary: #FF9398,
+            surfaceTint: #FF9398,
             onPrimary: #4A070C,
             primaryContainer: #6E1418,
             onPrimaryContainer: #FFDADB,
@@ -401,7 +393,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #F2F2F3,
             inverseOnSurface: #1B1B1E,
-            inversePrimary: #DC3540,
+            inversePrimary: #BF2E38,
             primaryFixed: #FFDADB,
             onPrimaryFixed: #410005,
             primaryFixedDim: #FFB3B7,
@@ -432,11 +424,11 @@ export global Scheme {
             onPrimary: #ffffff,
             primaryContainer: #EBE1FB,
             onPrimaryContainer: #381E54,
-            secondary: #8B6DA5,
+            secondary: #755C8B,
             onSecondary: #ffffff,
             secondaryContainer: #EBE0F5,
             onSecondaryContainer: #38244B,
-            tertiary: #AD9900,
+            tertiary: #726500,
             onTertiary: #ffffff,
             tertiaryContainer: #E7F1D1,
             onTertiaryContainer: #363400,
@@ -456,7 +448,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #333031,
             inverseOnSurface: #F7EFEF,
-            inversePrimary: #BA98F6,
+            inversePrimary: #C2A3F7,
             primaryFixed: #EFDAF4,
             onPrimaryFixed: #270E3A,
             primaryFixedDim: #DCB6ED,
@@ -478,8 +470,8 @@ export global Scheme {
             surfaceContainerHighest: #EBDFE1,
         },
         dark: {
-            primary: #BA98F6,
-            surfaceTint: #BA98F6,
+            primary: #C2A3F7,
+            surfaceTint: #C2A3F7,
             onPrimary: #381E54,
             primaryContainer: #583582,
             onPrimaryContainer: #EBE1FB,
@@ -532,16 +524,16 @@ export global Scheme {
 
     property <MaterialSchemes> blue-scheme: {
         light: {
-            primary: #0066CC,
-            surfaceTint: #0066CC,
+            primary: #0064C8,
+            surfaceTint: #0064C8,
             onPrimary: #ffffff,
             primaryContainer: #D6E8FF,
             onPrimaryContainer: #002D5C,
-            secondary: #5B7DB1,
+            secondary: #4B6691,
             onSecondary: #ffffff,
             secondaryContainer: #DAE6FA,
             onSecondaryContainer: #152F52,
-            tertiary: #E67300,
+            tertiary: #A15000,
             onTertiary: #ffffff,
             tertiaryContainer: #FFE8CC,
             onTertiaryContainer: #4D2600,
@@ -561,7 +553,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #313033,
             inverseOnSurface: #F4EFF4,
-            inversePrimary: #66B2FF,
+            inversePrimary: #6FB7FF,
             primaryFixed: #D8E2FF,
             onPrimaryFixed: #001A42,
             primaryFixedDim: #ADC6FF,
@@ -583,8 +575,8 @@ export global Scheme {
             surfaceContainerHighest: #E6E0E9,
         },
         dark: {
-            primary: #66B2FF,
-            surfaceTint: #66B2FF,
+            primary: #6FB7FF,
+            surfaceTint: #6FB7FF,
             onPrimary: #002D5C,
             primaryContainer: #004A8C,
             onPrimaryContainer: #D6E8FF,
@@ -612,7 +604,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #E6E1E6,
             inverseOnSurface: #1C1B1F,
-            inversePrimary: #0066CC,
+            inversePrimary: #0064C8,
             primaryFixed: #D8E2FF,
             onPrimaryFixed: #001A42,
             primaryFixedDim: #ADC6FF,
@@ -740,16 +732,16 @@ export global Scheme {
     };
     property <MaterialSchemes> teal-scheme: {
         light: {
-            primary: #008589,
-            surfaceTint: #008589,
+            primary: #007276,
+            surfaceTint: #007276,
             onPrimary: #ffffff,
             primaryContainer: #CBEEED,
             onPrimaryContainer: #003B3B,
-            secondary: #268C8F,
+            secondary: #1F7174,
             onSecondary: #ffffff,
             secondaryContainer: #CFECED,
             onSecondaryContainer: #00393A,
-            tertiary: #E464A2,
+            tertiary: #A04671,
             onTertiary: #ffffff,
             tertiaryContainer: #FFE0E4,
             onTertiaryContainer: #4F1F32,
@@ -820,7 +812,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #E0E3E9,
             inverseOnSurface: #181C1F,
-            inversePrimary: #008589,
+            inversePrimary: #007276,
             primaryFixed: #C4EBF2,
             onPrimaryFixed: #002629,
             primaryFixedDim: #80D7E1,
@@ -844,16 +836,16 @@ export global Scheme {
     };
     property <MaterialSchemes> green-scheme: {
         light: {
-            primary: #008213,
-            surfaceTint: #008213,
+            primary: #007611,
+            surfaceTint: #007611,
             onPrimary: #ffffff,
             primaryContainer: #D8EDD7,
             onPrimaryContainer: #033905,
-            secondary: #568B5D,
+            secondary: #456F4A,
             onSecondary: #ffffff,
             secondaryContainer: #D8EBDB,
             onSecondaryContainer: #133817,
-            tertiary: #AC79EE,
+            tertiary: #7855A7,
             onTertiary: #ffffff,
             tertiaryContainer: #FBE3FE,
             onTertiaryContainer: #3C264F,
@@ -873,7 +865,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #2E3231,
             inverseOnSurface: #EBF2F4,
-            inversePrimary: #7EC16D,
+            inversePrimary: #81C270,
             primaryFixed: #CCECD9,
             onPrimaryFixed: #002601,
             primaryFixedDim: #9AD8AF,
@@ -895,8 +887,8 @@ export global Scheme {
             surfaceContainerHighest: #D9E5E7,
         },
         dark: {
-            primary: #7EC16D,
-            surfaceTint: #7EC16D,
+            primary: #81C270,
+            surfaceTint: #81C270,
             onPrimary: #033905,
             primaryContainer: #135A0E,
             onPrimaryContainer: #D8EDD7,
@@ -924,7 +916,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #DDE4E6,
             inverseOnSurface: #181D1C,
-            inversePrimary: #008213,
+            inversePrimary: #007611,
             primaryFixed: #CCECD9,
             onPrimaryFixed: #002601,
             primaryFixedDim: #9AD8AF,
@@ -948,16 +940,16 @@ export global Scheme {
     };
     property <MaterialSchemes> amber-scheme: {
         light: {
-            primary: #A25300,
-            surfaceTint: #A25300,
+            primary: #9F5100,
+            surfaceTint: #9F5100,
             onPrimary: #ffffff,
             primaryContainer: #F5E3CC,
             onPrimaryContainer: #492300,
-            secondary: #99753A,
+            secondary: #7F6130,
             onSecondary: #ffffff,
             secondaryContainer: #F0E4CF,
             onSecondaryContainer: #432900,
-            tertiary: #00A6EE,
+            tertiary: #006C9B,
             onTertiary: #ffffff,
             tertiaryContainer: #D7EFFF,
             onTertiaryContainer: #003653,
@@ -977,7 +969,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #30312E,
             inverseOnSurface: #EEF2ED,
-            inversePrimary: #E39C40,
+            inversePrimary: #E6A551,
             primaryFixed: #EDE2C4,
             onPrimaryFixed: #311400,
             primaryFixedDim: #E0C386,
@@ -999,8 +991,8 @@ export global Scheme {
             surfaceContainerHighest: #DFE5DC,
         },
         dark: {
-            primary: #E39C40,
-            surfaceTint: #E39C40,
+            primary: #E6A551,
+            surfaceTint: #E6A551,
             onPrimary: #492300,
             primaryContainer: #723A00,
             onPrimaryContainer: #F5E3CC,
@@ -1028,7 +1020,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #E0E4DF,
             inverseOnSurface: #1B1C18,
-            inversePrimary: #A25300,
+            inversePrimary: #9F5100,
             primaryFixed: #EDE2C4,
             onPrimaryFixed: #311400,
             primaryFixedDim: #E0C386,
@@ -1057,11 +1049,11 @@ export global Scheme {
             onPrimary: #ffffff,
             primaryContainer: #FEDDDD,
             onPrimaryContainer: #54121A,
-            secondary: #AB6663,
+            secondary: #905653,
             onSecondary: #ffffff,
             secondaryContainer: #F9DEDB,
             onSecondaryContainer: #4D1E1F,
-            tertiary: #00B896,
+            tertiary: #00745E,
             onTertiary: #ffffff,
             tertiaryContainer: #CAF6F6,
             onTertiaryContainer: #003D35,
@@ -1081,7 +1073,7 @@ export global Scheme {
             scrim: #000000,
             inverseSurface: #33302E,
             inverseOnSurface: #F3F1EB,
-            inversePrimary: #F68792,
+            inversePrimary: #F797A0,
             primaryFixed: #FDDAD1,
             onPrimaryFixed: #3A0409,
             primaryFixedDim: #F9B2A6,
@@ -1103,8 +1095,8 @@ export global Scheme {
             surfaceContainerHighest: #E8E2D9,
         },
         dark: {
-            primary: #F68792,
-            surfaceTint: #F68792,
+            primary: #F797A0,
+            surfaceTint: #F797A0,
             onPrimary: #54121A,
             primaryContainer: #812430,
             onPrimaryContainer: #FEDDDD,

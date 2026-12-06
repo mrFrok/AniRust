@@ -79,6 +79,7 @@ export component StateLayer {
 export component FocusTouchArea inherits TouchArea {
     out property <bool> has_focus <=> focus_scope.has_focus;
     out property <bool> enter_pressed;
+    in property <bool> focus_on_tab_navigation: true;
     in property <string> tooltip;
     in property <length> tooltip_offset;
 
@@ -90,6 +91,12 @@ export component FocusTouchArea inherits TouchArea {
         x: 0;
         width: 0px;
         enabled: root.enabled;
+        focus-on-tab-navigation: root.focus_on_tab_navigation;
+
+        // Activation can open another page or dialog before key-up arrives.
+        focus-changed-event => {
+            if !self.has-focus { root.enter_pressed = false; }
+        }
 
         key_pressed(event) => {
             if !root.enabled {

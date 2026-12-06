@@ -178,16 +178,38 @@ pub fn load(
 ) {
     // Another release's episode stops: its picture would otherwise go on
     // playing over this one's page.
-    if window.get_playing() && state.borrow().release_id != release_id {
-        window.invoke_close_player();
+    if state.borrow().release_id != release_id {
+        if window.get_playing() {
+            window.invoke_close_player();
+        }
+        window.set_release_title("".into());
+        window.set_release_original_title("".into());
+        window.set_release_note("".into());
+        window.set_release_score("".into());
+        window.set_release_year("".into());
+        window.set_release_status("".into());
+        window.set_release_episodes_label("".into());
+        window.set_poster_loaded(false);
+        window.set_backdrop_loaded(false);
     }
     window.set_release_loading(true);
-    {
+    window.set_release_load_error("".into());
+    window.set_release_watchable(true);
+    window.set_dubbers(Default::default());
+    window.set_sources(Default::default());
+    window.set_episodes(Default::default());
+    window.set_resume_episode(0);
+    let generation = {
         let mut state = state.borrow_mut();
+        state.release = None;
         state.release_id = release_id;
+        state.dubbers.clear();
+        state.sources.clear();
+        state.episodes.clear();
         state.related.clear();
         state.platforms.clear();
-    }
+        state.next_generation()
+    };
     // The last release's links would otherwise sit under this one's title
     // until its own arrive.
     window.set_release_related(slint::ModelRc::new(VecModel::<LinkItem>::default()));
@@ -203,54 +225,77 @@ pub fn load(
     // `Client` is cheap to clone and shares its connection pool, so the task
     // gets its own rather than borrowing across threads.
     let api = (*fetch_client).clone();
+    // Extended, so the franchise comes inlined in the same answer.
     tasks::spawn(
-        async move {
-            // Extended, so the franchise comes inlined in the same answer.
-            let release = api.release(release_id, true).await;
-            let dubbers = api.dubbers(release_id).await;
-            (release, dubbers)
-        },
-        move |(release, dubbers)| {
+        async move { api.release(release_id, true).await },
+        move |release| {
             let Some(window) = weak.upgrade() else { return };
+            if !state.borrow().is_current(generation) {
+                return;
+            }
 
-            match (release, dubbers) {
-                (Ok(release), Ok(dubbers)) => {
+            match release {
+                Ok(release) => {
                     show_release(&window, &release);
                     show_related(&window, &state, &release);
-                    // Decorative, so these load on their own: the screen is
-                    // usable before either image arrives.
-                    load_poster(&window, http.clone(), release.poster_url());
-                    load_backdrop(
-                        &window,
-                        http,
-                        release
-                            .screenshot_urls()
-                            .first()
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                    {
-                        let mut state = state.borrow_mut();
-                        state.release = Some(release);
-                        state.dubbers = dubbers;
-                        state.dubber = 0;
+                    load_art(&window, &state, http, &release);
+                    let watchable = !release.is_unreleased();
+                    state.borrow_mut().release = Some(release);
+                    if watchable {
+                        load_dubbers(&window, &state, client);
+                    } else {
+                        window.set_release_loading(false);
                     }
-                    show_dubbers(&window, &state.borrow());
-                    // The voice-over the account pinned, if it pinned one; the
-                    // most watched otherwise, which the server lists first.
-                    let first = state
-                        .borrow()
-                        .dubbers
-                        .iter()
-                        .position(|dubber| dubber.pinned)
-                        .unwrap_or(0);
-                    select_dubber(&window, &state, client, first, None);
                 }
-                (Err(error), _) | (_, Err(error)) => {
+                Err(error) => {
                     tracing::error!(%error, release_id, "could not load the release");
+                    window.set_release_load_error("release".into());
                     window.set_release_loading(false);
                 }
             }
+        },
+    );
+}
+
+pub fn load_dubbers(window: &MainWindow, state: &Rc<RefCell<ReleaseState>>, client: Rc<Client>) {
+    let (release_id, generation) = {
+        let mut state = state.borrow_mut();
+        (state.release_id, state.next_generation())
+    };
+    window.set_release_loading(true);
+    window.set_release_load_error("".into());
+    let state = Rc::clone(state);
+    let weak = window.as_weak();
+    let api = (*client).clone();
+    tasks::spawn(
+        async move { api.dubbers(release_id).await },
+        move |result| {
+            let Some(window) = weak.upgrade() else { return };
+            if !state.borrow().is_current(generation) {
+                return;
+            }
+            let dubbers = match result {
+                Ok(dubbers) => dubbers,
+                Err(error) => {
+                    tracing::error!(%error, release_id, "could not load voice-overs");
+                    window.set_release_load_error("dubbers".into());
+                    window.set_release_loading(false);
+                    return;
+                }
+            };
+            if dubbers.is_empty() {
+                window.set_release_loading(false);
+                return;
+            }
+            // The account's pinned voice-over, or the server's first choice.
+            let first = dubbers.iter().position(|dubber| dubber.pinned).unwrap_or(0);
+            {
+                let mut state = state.borrow_mut();
+                state.dubbers = dubbers;
+                state.dubber = first;
+                show_dubbers(&window, &state);
+            }
+            select_dubber(&window, &state, client, first, None);
         },
     );
 }
@@ -282,6 +327,9 @@ pub fn select_dubber(
     };
 
     window.set_dubber(index as i32);
+    window.set_release_loading(true);
+    window.set_release_load_error("".into());
+    window.set_resume_episode(0);
     window.set_sources(slint::ModelRc::new(VecModel::from(
         Vec::<PickerOption>::new(),
     )));
@@ -309,10 +357,15 @@ pub fn select_dubber(
                     state.borrow_mut().sources = sources;
                     state.borrow_mut().source = 0;
                     show_sources(&window, &state.borrow());
+                    if state.borrow().sources.is_empty() {
+                        window.set_release_loading(false);
+                        return;
+                    }
                     select_source(&window, &state, client, 0, then);
                 }
                 Err(error) => {
                     tracing::error!(%error, "could not load sources");
+                    window.set_release_load_error("sources".into());
                     window.set_release_loading(false);
                 }
             }
@@ -344,6 +397,10 @@ pub fn select_source(
     };
 
     window.set_source(index as i32);
+    window.set_release_loading(true);
+    window.set_release_load_error("".into());
+    window.set_resume_episode(0);
+    window.set_episodes(Default::default());
 
     let weak = window.as_weak();
     let state = Rc::clone(state);
@@ -371,26 +428,48 @@ pub fn select_source(
                     }
                     return;
                 }
-                Err(error) => tracing::error!(%error, "could not load episodes"),
+                Err(error) => {
+                    tracing::error!(%error, "could not load episodes");
+                    window.set_release_load_error("episodes".into());
+                }
             }
             window.set_release_loading(false);
         },
     );
 }
 
-/// Fetches the poster and hands it to the screen when it arrives.
-pub fn load_poster(window: &MainWindow, http: reqwest::Client, url: String) {
-    tasks::fetch_into(window, http, url, |window, image| {
-        window.set_release_poster(image);
-        window.set_poster_loaded(true);
-    });
-}
-
-/// Fetches the still shown behind the play button.
-pub fn load_backdrop(window: &MainWindow, http: reqwest::Client, url: String) {
-    tasks::fetch_into(window, http, url, |window, image| {
-        window.set_release_backdrop(image);
-        window.set_backdrop_loaded(true);
+/// Artwork loads independently; a response for a previous title must not be
+/// drawn over the page that is now open.
+fn load_art(
+    window: &MainWindow,
+    state: &Rc<RefCell<ReleaseState>>,
+    http: reqwest::Client,
+    release: &Release,
+) {
+    let id = release.id;
+    let poster_state = Rc::clone(state);
+    tasks::fetch_into(
+        window,
+        http.clone(),
+        release.poster_url(),
+        move |window, image| {
+            if poster_state.borrow().release_id == id {
+                window.set_release_poster(image);
+                window.set_poster_loaded(true);
+            }
+        },
+    );
+    let state = Rc::clone(state);
+    let url = release
+        .screenshot_urls()
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    tasks::fetch_into(window, http, url, move |window, image| {
+        if state.borrow().release_id == id {
+            window.set_release_backdrop(image);
+            window.set_backdrop_loaded(true);
+        }
     });
 }
 

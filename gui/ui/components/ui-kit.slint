@@ -10,13 +10,14 @@
 // Everything takes its colours from `MaterialPalette` and `Tint`, so a change
 // of accent or appearance reaches all of it without a second switch.
 
-import { MaterialPalette, FilledButton, ToolTip } from "@material";
+import { MaterialPalette, FilledButton, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing, Motion } from "../globals/shape.slint";
-import { Tint } from "../globals/tint.slint";
+import { Tr } from "../globals/tr.slint";
+import { RoundIconButton } from "round-icon-button.slint";
+export { RoundIconButton }
 
-/// A pill on a pastel wash: the quick actions on the home screen, the status
-/// of a release, the count beside a heart.
+/// A compact action with explicit foreground and container colours.
 ///
 /// The wash and the ink are handed in as a pair rather than named as a hue,
 /// because the pair has to stay legible when the dark half is on and only the
@@ -25,9 +26,10 @@ export component TintPill inherits Rectangle {
     in property <string> text;
     in property <image> icon;
     in property <bool> has-icon: icon.width > 0;
-    in property <color> wash: Tint.coral-bg;
-    in property <color> ink: Tint.coral-ink;
+    in property <color> wash: MaterialPalette.secondary-container;
+    in property <color> ink: MaterialPalette.on-secondary-container;
     in property <bool> enabled: true;
+    out property <bool> has-focus: touch.has-focus;
     /// A trailing hint, usually a chevron for a pill that opens a choice.
     in property <image> trailing;
     in property <bool> has-trailing: trailing.width > 0;
@@ -36,11 +38,15 @@ export component TintPill inherits Rectangle {
 
     height: root.inner-height;
     border-radius: Shape.full;
+    border-width: touch.has-focus ? 2px : 0px;
+    border-color: MaterialPalette.on-surface;
+    forward-focus: touch;
     background: touch.has-hover && root.enabled ? root.wash.darker(0.05) : root.wash;
     opacity: root.enabled ? 1.0 : 0.5;
     accessible-role: button;
     accessible-enabled: root.enabled;
     accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
     // As wide as its content: a pill is a label, not a bar. A caller that
     // wants it to fill a column sets `width: 100%` itself.
     width: (root.has-icon ? 30px : 0px)
@@ -86,7 +92,8 @@ export component TintPill inherits Rectangle {
         }
     }
 
-    touch := TouchArea {
+    touch := StateLayerArea {
+        color: transparent;
         mouse-cursor: root.enabled ? pointer : default;
         enabled: root.enabled;
         clicked => { root.clicked(); }
@@ -98,15 +105,24 @@ export component TintPill inherits Rectangle {
 component TextTab inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
+    in property <bool> tab-stop;
+    in property <bool> move-focus-here;
     callback picked();
     callback scroll(length) -> EventResult;
+    callback move-focus(int);
+    callback reveal();
 
     height: 52px;
     background: transparent;
+    forward-focus: touch;
+    border-width: touch.has-focus ? 2px : 0px;
+    border-color: MaterialPalette.primary;
+    border-radius: Shape.small;
     accessible-role: tab;
     accessible-label: self.text;
     accessible-item-selected: root.selected;
     accessible-action-default => { root.picked(); }
+    changed move-focus-here => { if root.move-focus-here { touch.focus(); } }
 
     VerticalLayout {
         spacing: 0;
@@ -135,9 +151,23 @@ component TextTab inherits Rectangle {
         }
     }
 
-    touch := TouchArea {
+    touch := StateLayerArea {
+        color: transparent;
+        focus-on-tab-navigation: root.tab-stop;
         mouse-cursor: pointer;
         clicked => { root.picked(); }
+        changed has-focus => { if self.has-focus { root.reveal(); } }
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow {
+                root.move-focus(-1);
+                return accept;
+            }
+            if event.text == Key.RightArrow {
+                root.move-focus(1);
+                return accept;
+            }
+            reject
+        }
         scroll-event(event) => {
             root.scroll(event.delta-x != 0px ? event.delta-x : event.delta-y)
         }
@@ -151,24 +181,44 @@ export component TextTabs inherits Rectangle {
     /// Distance between two labels. The phone client keeps them close.
     in property <length> gap: Spacing.comfortable;
     callback select(int);
+    private property <int> focus-target: -1;
+    private property <int> tab-stop: root.current;
+    changed current => { root.tab-stop = root.current; }
+    accessible-role: tab-list;
 
     height: 52px;
     background: transparent;
 
     tabs := Flickable {
+        x: 0px;
         interactive: self.content-width > self.width;
         content-width: row.preferred-width;
-        width: 100%;
+        width: row.preferred-width > root.width
+            ? max(0px, root.width - 2 * Spacing.control-height - Spacing.small) : root.width;
         height: 100%;
 
         row := HorizontalLayout {
             spacing: root.gap;
             alignment: start;
 
-            for item[index] in root.items: TextTab {
+            for item[index] in root.items: tab := TextTab {
                 text: item;
                 selected: index == root.current;
+                tab-stop: index == root.tab-stop;
+                move-focus-here: root.focus-target == index;
                 picked => { root.select(index); }
+                move-focus(step) => {
+                    root.focus-target = -1;
+                    root.focus-target = Math.mod(index + step + root.items.length, root.items.length);
+                }
+                reveal => {
+                    root.tab-stop = index;
+                    if tabs.interactive {
+                        let end = tabs.width - tab.x - tab.width;
+                        tabs.content-x = clamp(clamp(tabs.content-x, min(end, -tab.x), -tab.x),
+                            tabs.width - tabs.content-width, 0px);
+                    }
+                }
                 scroll(delta) => {
                     if !tabs.interactive { return reject; }
                     tabs.content-x = clamp(tabs.content-x + delta, tabs.width - tabs.content-width, 0px);
@@ -177,37 +227,53 @@ export component TextTabs inherits Rectangle {
             }
         }
     }
+
+    if tabs.interactive: RoundIconButton {
+        x: tabs.width + Spacing.tight;
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../icons/back.svg");
+        tooltip: Tr.tabs-scroll-back;
+        enabled: tabs.content-x < 0px;
+        clicked => { tabs.content-x = min(0px, tabs.content-x + tabs.width * 0.75); }
+    }
+
+    if tabs.interactive: RoundIconButton {
+        x: tabs.width + Spacing.control-height + Spacing.small;
+        y: (parent.height - self.height) / 2;
+        icon: @image-url("../icons/chevron.svg");
+        tooltip: Tr.tabs-scroll-forward;
+        enabled: tabs.content-x > tabs.width - tabs.content-width;
+        clicked => { tabs.content-x = max(tabs.width - tabs.content-width, tabs.content-x - tabs.width * 0.75); }
+    }
 }
 
-/// The search field: a round surface, a magnifier, and the text itself. No
-/// button — Enter searches, as it does in the phone client. A clear cross
-/// appears once there is something to clear.
+/// A search field with Enter and a visible submit button.
 export component SearchField inherits Rectangle {
     in-out property <string> text;
     in property <string> placeholder;
     in property <bool> enabled: true;
     callback searched(string);
+    accessible-role: search;
 
     height: 44px;
     border-radius: Shape.full;
     background: MaterialPalette.surface-container;
     border-width: input.has-focus ? 1.5px : 1px;
-    border-color: input.has-focus ? MaterialPalette.primary : MaterialPalette.outline-variant;
+    border-color: input.has-focus ? MaterialPalette.primary : MaterialPalette.outline;
     animate border-color { duration: Motion.standard-duration; easing: Motion.standard; }
 
     HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 10px;
-        spacing: 10px;
+        padding-right: Spacing.tight;
+        spacing: Spacing.hair;
 
-        VerticalLayout {
-            alignment: center;
-
-            Image {
-                source: @image-url("../icons/search.svg");
-                colorize: input.has-focus ? MaterialPalette.primary : MaterialPalette.on-surface-variant;
-                width: 20px;
-                height: 20px;
+        RoundIconButton {
+            icon: @image-url("../icons/search.svg");
+            tooltip: Tr.submit-search;
+            enabled: root.enabled;
+            show-outline: false;
+            clicked => {
+                input.focus();
+                if root.text != "" { root.searched(root.text); }
             }
         }
 
@@ -246,78 +312,18 @@ export component SearchField inherits Rectangle {
             }
         }
 
-        if root.text != "": Rectangle {
-            width: 28px;
-            height: 28px;
+        if root.text != "": RoundIconButton {
             y: (parent.height - self.height) / 2;
-            border-radius: 14px;
-            background: clear.has-hover ? MaterialPalette.surface-container-highest : transparent;
-
-            Image {
-                source: @image-url("../icons/close.svg");
-                colorize: MaterialPalette.on-surface-variant;
-                width: 16px;
-                height: 16px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-            }
-
-            clear := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
-                    root.text = "";
-                    input.focus();
-                    root.searched("");
-                }
+            icon: @image-url("../icons/close.svg");
+            tooltip: Tr.clear-search;
+            enabled: root.enabled;
+            show-outline: false;
+            clicked => {
+                input.focus();
+                root.text = "";
+                root.searched("");
             }
         }
-    }
-}
-
-/// A round button with a line icon and a tooltip, for actions that need no
-/// label: the heart and the bookmark beside a title, a bell in the bar.
-export component RoundIconButton inherits Rectangle {
-    in property <image> icon;
-    in property <string> tooltip;
-    in property <bool> active: false;
-    in property <bool> enabled: true;
-    callback clicked();
-
-    width: 44px;
-    height: 44px;
-    border-radius: 22px;
-    background: root.active ? MaterialPalette.primary-container
-        : touch.has-hover && root.enabled ? MaterialPalette.surface-container
-        : transparent;
-    border-width: 1px;
-    border-color: root.active ? transparent : MaterialPalette.outline-variant;
-    opacity: root.enabled ? 1.0 : 0.45;
-    accessible-role: button;
-    accessible-label: root.tooltip;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-
-    Image {
-        source: root.icon;
-        colorize: root.active ? MaterialPalette.on-primary-container : MaterialPalette.on-surface;
-        width: 20px;
-        height: 20px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-    }
-
-    if touch.has-hover && !touch.pressed && root.tooltip != "": tip := ToolTip {
-        x: min(0px, root.width - self.width);
-        y: root.height + Spacing.tight;
-        width: self.preferred-width;
-        height: self.preferred-height;
-        text: root.tooltip;
-    }
-
-    touch := TouchArea {
-        mouse-cursor: root.enabled ? pointer : default;
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
     }
 }
 
@@ -424,11 +430,11 @@ export component EmptyState inherits HorizontalLayout {
                 width: 76px;
                 height: 76px;
                 border-radius: 38px;
-                background: Tint.coral-bg;
+                background: MaterialPalette.secondary-container;
 
                 Image {
                     source: root.icon;
-                    colorize: Tint.coral-ink;
+                    colorize: MaterialPalette.on-secondary-container;
                     width: 34px;
                     height: 34px;
                     x: (parent.width - self.width) / 2;

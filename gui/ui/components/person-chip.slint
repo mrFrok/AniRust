@@ -2,7 +2,7 @@
 //
 // Someone, as a row of people shows them.
 
-import { MaterialPalette } from "@material";
+import { MaterialPalette, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing } from "../globals/shape.slint";
 import { PersonItem } from "../structs.slint";
@@ -10,11 +10,18 @@ import { PersonItem } from "../structs.slint";
 /// A person in a row of people: face, name, and a dot when online.
 export component PersonChip inherits Rectangle {
     in property <PersonItem> person;
+    out property <bool> has-focus: touch.has-focus;
     callback clicked;
 
     height: 52px;
     border-radius: Shape.medium;
     background: touch.has-hover ? MaterialPalette.surface-container-high : MaterialPalette.surface-container;
+    forward-focus: touch;
+    accessible-role: button;
+    accessible-label: root.person.login;
+    accessible-action-default => { root.clicked(); }
+    border-width: touch.has-focus ? 2px : 0px;
+    border-color: MaterialPalette.primary;
 
     HorizontalLayout {
         padding-left: Spacing.small;
@@ -32,6 +39,7 @@ export component PersonChip inherits Rectangle {
                 clip: true;
 
                 Image {
+                    accessible-role: none;
                     source: root.person.avatar;
                     image-fit: cover;
                     width: 100%;
@@ -62,7 +70,7 @@ export component PersonChip inherits Rectangle {
         }
     }
 
-    touch := TouchArea {
+    touch := StateLayerArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }

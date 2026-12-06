@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { MaterialPalette, StateLayerArea, ToolTip } from "@material";
+import { Spacing } from "../globals/shape.slint";
+
+/// A round button with a line icon and a tooltip for actions without a visible label.
+export component RoundIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> tooltip;
+    in property <bool> active: false;
+    in property <bool> checkable: false;
+    in property <bool> show-outline: true;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: Spacing.control-height;
+    height: Spacing.control-height;
+    border-radius: Spacing.control-height / 2;
+    background: root.active ? MaterialPalette.primary-container
+        : touch.has-hover && root.enabled ? MaterialPalette.surface-container
+        : transparent;
+    border-width: touch.has-focus ? 2px : root.show-outline ? 1px : 0px;
+    border-color: touch.has-focus ? MaterialPalette.primary
+        : root.active ? transparent : MaterialPalette.outline-variant;
+    forward-focus: touch;
+    opacity: root.enabled ? 1.0 : 0.45;
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.active;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    Image {
+        accessible-role: none;
+        source: root.icon;
+        colorize: root.active ? MaterialPalette.on-primary-container : MaterialPalette.on-surface;
+        width: 20px;
+        height: 20px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+
+    if (touch.has-hover || touch.has-focus) && !touch.pressed && root.tooltip != "": ToolTip {
+        x: min(0px, root.width - self.width);
+        y: root.height + Spacing.tight;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: root.tooltip;
+    }
+
+    touch := StateLayerArea {
+        color: transparent;
+        mouse-cursor: root.enabled ? pointer : default;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}

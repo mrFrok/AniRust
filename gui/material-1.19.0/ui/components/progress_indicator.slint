@@ -3,6 +3,7 @@
 
 import { MaterialStyleMetrics } from "../styling/material_style_metrics.slint";
 import { MaterialPalette } from "../styling/material_palette.slint";
+import { MaterialAnimations } from "../styling/material_animations.slint";
 
 export component LinearProgressIndicator {
     in property <float> progress;
@@ -54,7 +55,8 @@ export component CircularProgressIndicator {
         property <float> start_x: self.viewbox_width / 2;
         property <float> start_y: self.viewbox_height / 2;
         property <float> inner_radius: self.radius - (root.bar_height * (self.viewbox_height / self.height));
-        property <float> start: !root.indeterminate ? 0 : 1 * mod(animation-tick(), 1.5s) / 1.5s;
+        property <float> start: !root.indeterminate || MaterialAnimations.reduced_motion
+            ? 0 : mod(animation-tick(), 1.5s) / 1.5s;
         property <float> progress: !root.indeterminate ? root.progress : 0.5;
 
         x: background_layer.x;

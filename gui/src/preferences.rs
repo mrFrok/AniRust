@@ -174,6 +174,7 @@ pub struct Preferences {
     enhance_profile: usize,
     /// The interface's size, as a place in [`UI_SCALES`].
     pub ui_scale: usize,
+    pub always_reduce_motion: bool,
     /// FNV-1a of `Engine:version` for the engine update the viewer put
     /// away; 0 until one is dismissed.
     pub dismissed_engine_update: u64,
@@ -208,6 +209,7 @@ impl Default for Preferences {
             machine_tested: false,
             enhance_profile: 2,
             ui_scale: 1,
+            always_reduce_motion: false,
             dismissed_engine_update: 0,
             version: 1,
         }

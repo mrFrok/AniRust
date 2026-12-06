@@ -5,7 +5,7 @@
 import "fonts/Inter-Regular.ttf";
 import "fonts/Inter-Medium.ttf";
 import "fonts/Inter-SemiBold.ttf";
-import { MaterialPalette, MaterialSchemes } from "@material";
+import { MaterialAnimations, MaterialPalette, MaterialSchemes } from "@material";
 import { Scheme, Appearance, Accent } from "globals/scheme.slint";
 import { Tr } from "globals/tr.slint";
 import { Shape, Spacing } from "globals/shape.slint";
@@ -48,7 +48,9 @@ export component MainWindow inherits Window {
     // window sizing itself from that layout would be reading its own output.
     max-width: 100000px;
     max-height: 100000px;
-    background: root.appearance == Appearance.transparent ? Scheme.glass-window : MaterialPalette.background;
+    background: root.appearance == Appearance.transparent && root.native-glass
+        ? Scheme.glass-window
+        : MaterialPalette.background;
 
     // Language, pushed from Rust and mirrored into the global so every string
     // on screen re-evaluates the moment it changes.
@@ -59,6 +61,7 @@ export component MainWindow inherits Window {
         Scheme.accent = root.accent;
         Scheme.native-glass = root.native-glass;
         MaterialPalette.schemes = root.schemes;
+        MaterialAnimations.reduced-motion = root.reduced-motion;
         root.measure();
         root.update-metrics();
     }
@@ -128,6 +131,8 @@ export component MainWindow inherits Window {
     in property <image> release-backdrop;
     in property <bool> backdrop-loaded: false;
     in property <bool> release-loading: true;
+    in property <string> release-load-error;
+    callback retry-release();
     in property <[PickerOption]> dubbers: [];
     in property <int> dubber: 0;
     in property <[PickerOption]> sources: [];
@@ -531,6 +536,8 @@ export component MainWindow inherits Window {
     /// Whether the grid is showing search results or the default list.
     in property <bool> searching: false;
     in property <bool> results-loading: false;
+    in property <bool> results-load-failed: false;
+    callback retry-results();
     in-out property <string> query;
 
     /// Which destination is open: 0 home, 1 browse, 2 saved, 3 feed,
@@ -736,6 +743,11 @@ export component MainWindow inherits Window {
     callback select-language(int);
     in property <int> ui-scale-choice: 1;
     callback select-ui-scale(int);
+    in property <bool> always-reduce-motion;
+    in property <bool> system-reduced-motion;
+    out property <bool> reduced-motion: root.always-reduce-motion || root.system-reduced-motion;
+    callback set-reduce-motion(bool);
+    changed reduced-motion => { MaterialAnimations.reduced-motion = root.reduced-motion; }
 
     browsing := HorizontalLayout {
         width: 100%;
@@ -814,6 +826,7 @@ export component MainWindow inherits Window {
             notify: root.notify-switches;
             language: root.language-choice;
             ui-scale: root.ui-scale-choice;
+            reduce-motion: root.always-reduce-motion;
             appearance: root.appearance-choice;
             accent: root.accent-index;
             glass-selected: root.appearance == Appearance.transparent;
@@ -864,6 +877,7 @@ export component MainWindow inherits Window {
             flip-notify(i) => { root.flip-notify(i); }
             select-language(i) => { root.select-language(i); }
             select-ui-scale(i) => { root.select-ui-scale(i); }
+            set-reduce-motion(on) => { root.set-reduce-motion(on); }
             select-appearance(i) => { root.select-appearance(i); }
             select-accent(i) => { root.select-accent(i); }
             set-compositor-blur(on) => { root.set-compositor-blur(on); }
@@ -937,6 +951,8 @@ export component MainWindow inherits Window {
             results: root.results;
             searching: root.searching;
             loading: root.results-loading;
+            load-failed: root.results-load-failed;
+            retry-load => { root.retry-results(); }
             query <=> root.query;
 
             signed-in: root.signed-in;
@@ -1038,6 +1054,8 @@ export component MainWindow inherits Window {
         backdrop: root.release-backdrop;
         backdrop-loaded: root.backdrop-loaded;
         loading: root.release-loading;
+        load-error: root.release-load-error;
+        retry-load => { root.retry-release(); }
         dubbers: root.dubbers;
         dubber: root.dubber;
         sources: root.sources;
@@ -1623,6 +1641,10 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (root.show-sign-in || root.comments-open || root.notifications-open || root.collection-editor-open || root.collection-picker-open || root.settings-open || root.report-open || root.deletion-open || root.editor-open || root.admin-open || root.confirm-sign-out || root.franchise-open || !root.playing) { return reject; }
+            if event.text == Key.Tab || event.text == Key.Backtab {
+                player.wake();
+                return reject;
+            }
 
             // ---- transport ----
             if (pressed == " " || pressed == "k") { root.toggle-pause(); return accept; }

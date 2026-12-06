@@ -81,6 +81,7 @@ slint = { version = "1.19.1", default-features = false, features = [
     "unstable-winit-030",
 ] }
 raw-window-handle = "0.6"
+i-slint-core = "=1.19.1"
 qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
@@ -92,13 +93,21 @@ libc = "0.2"
 # Share winit's libwayland connection because Wayland objects are connection-local.
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # The GPUs' makers on Windows, from DXGI's adapter list, so the menu offers
 # the neural engines the machine can run. The version Slint's accessibility
 # already brings in.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSWorkspace"] }
 
 # `cargo deb -p anirust-gui` — a .deb for Debian and Ubuntu.
 [package.metadata.deb]

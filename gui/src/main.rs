@@ -28,8 +28,10 @@ mod enhance;
 mod feed;
 mod gpus;
 mod home;
+mod motion;
 mod notifications;
 mod people;
+mod playback_power;
 mod preferences;
 mod progress;
 mod qr;
@@ -216,7 +218,7 @@ fn main() -> Result<()> {
     wire_account(&window, &app);
     wire_release(&window, &app);
     let advance = wire_player(&window, &app);
-    drive_status(&window, &app, advance);
+    let status_timer = drive_status(&window, &app, advance);
 
     // Before anything is fetched: a restored session changes what the server
     // answers with, down to which episodes are marked watched.
@@ -243,6 +245,7 @@ fn main() -> Result<()> {
     let _updates = update::wire(&window, app.http.clone(), &app.prefs);
 
     let result = window.run();
+    drop(status_timer);
     app.torrents.borrow_mut().shutdown();
     result.context("running the event loop")
 }
@@ -497,6 +500,22 @@ fn wire_preferences(
         }
     });
     window.set_ui_scale_choice(preferences.ui_scale.min(preferences::UI_SCALES.len() - 1) as i32);
+    window.set_always_reduce_motion(preferences.always_reduce_motion);
+    motion::apply(window);
+    motion::watch(window);
+    window.on_set_reduce_motion({
+        let held = Rc::clone(held);
+        let weak = window.as_weak();
+        move |on| {
+            let Some(window) = weak.upgrade() else { return };
+            let mut preferences = held.get();
+            preferences.always_reduce_motion = on;
+            held.set(preferences);
+            window.set_always_reduce_motion(on);
+            motion::apply(&window);
+            preferences.save();
+        }
+    });
     desktop::watch_window(window, {
         let held = Rc::clone(held);
         move || preferences::ui_scale_factor(held.get().ui_scale)
@@ -1580,6 +1599,14 @@ fn wire_collections(window: &MainWindow, app: &Rc<App>) {
 }
 
 fn wire_home(window: &MainWindow, app: &Rc<App>) {
+    window.on_retry_results({
+        let weak = window.as_weak();
+        let app = Rc::clone(app);
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            home::retry(&window, &app.home, &app.client, app.http.clone());
+        }
+    });
     let weak = window.as_weak();
 
     window.on_load_more_results({
@@ -1973,6 +2000,31 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
 
 fn wire_release(window: &MainWindow, app: &Rc<App>) {
     let weak = window.as_weak();
+
+    window.on_retry_release({
+        let app = Rc::clone(app);
+        let weak = weak.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let (id, dubber, source) = {
+                let state = app.release.borrow();
+                (state.release_id, state.dubber, state.source)
+            };
+            match window.get_release_load_error().as_str() {
+                "release" => release::load(
+                    &window,
+                    &app.release,
+                    Rc::clone(&app.client),
+                    app.http.clone(),
+                    id,
+                ),
+                "dubbers" => release::load_dubbers(&window, &app.release, Rc::clone(&app.client)),
+                "sources" => window.invoke_select_dubber(dubber as i32),
+                "episodes" => window.invoke_select_source(source as i32),
+                _ => {}
+            }
+        }
+    });
 
     window.on_prefetch_torrent({
         let app = Rc::clone(app);
@@ -5427,7 +5479,7 @@ fn ensure_auto_network(app: &Rc<App>, player: &Player) {
     bench::spawn_auto_network(engine);
 }
 
-fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
+fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) -> slint::Timer {
     let player = app.bridge.player();
     ensure_auto_network(app, player);
     let app = Rc::clone(app);
@@ -5450,6 +5502,7 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
     // Whether the decoder has been looked at this run, for a VA-API driver
     // the GPU lacks: said once, not each episode.
     let decoder_judged = Cell::new(false);
+    let power = playback_power::PlaybackPower::default();
 
     let timer = slint::Timer::default();
     timer.start(
@@ -5467,6 +5520,14 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             // still told the application is open, so the tick runs once more
             // below before returning.
             let status = window.get_playing().then(|| player.status());
+            power.update(
+                window.window(),
+                status.as_ref().is_some_and(|status| match status.state {
+                    PlaybackState::Playing => true,
+                    PlaybackState::Buffering => !player.is_paused().unwrap_or(false),
+                    _ => false,
+                }),
+            );
             update_presence(&window, &app, status.as_ref());
             // Before the return below: a settings page is read with nothing
             // playing as often as during an episode.
@@ -5638,9 +5699,7 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) {
             show_tracks(&window, player, &status, &settings, &known_tracks);
         },
     );
-    // The window needs this for its whole life; dropping the timer would stop
-    // the clock.
-    std::mem::forget(timer);
+    timer
 }
 
 /// Keeps the subtitle and audio menus in step with the file.

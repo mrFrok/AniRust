@@ -7,13 +7,10 @@
 // same items up, so the rail is that column: the mark at the top, the
 // destinations under it, settings kept apart at the foot.
 //
-// The chosen destination gets the soft coral capsule behind its icon and a
-// coral name — the same pair the phone client uses for its selected tab —
-// rather than a filled bar. It says where you are without shouting.
+// The capsule and label mark the current destination in the selected accent.
 
-import { MaterialPalette, NavigationItem } from "@material";
+import { MaterialPalette, NavigationItem, StateLayerArea } from "@material";
 import { Spacing, Motion } from "../globals/shape.slint";
-import { Tint } from "../globals/tint.slint";
 
 /// One destination: an icon in its capsule, and the name under it.
 component RailItem inherits Rectangle {
@@ -28,6 +25,7 @@ component RailItem inherits Rectangle {
     width: 100%;
     height: root.compact ? 46px : 66px;
     background: transparent;
+    forward-focus: touch;
     accessible-role: button;
     accessible-label: root.text;
     accessible-item-selected: root.selected;
@@ -44,14 +42,16 @@ component RailItem inherits Rectangle {
                 width: 60px;
                 height: 100%;
                 border-radius: 16px;
-                background: root.selected ? Tint.coral-bg
+                border-width: touch.has-focus ? 2px : 0px;
+                border-color: MaterialPalette.primary;
+                background: root.selected ? MaterialPalette.secondary-container
                     : touch.has-hover ? MaterialPalette.surface-container
                     : transparent;
                 animate background { duration: Motion.standard-duration; easing: Motion.standard; }
 
                 Image {
                     source: root.icon;
-                    colorize: root.selected ? Tint.coral-ink : MaterialPalette.on-surface-variant;
+                    colorize: root.selected ? MaterialPalette.on-secondary-container : MaterialPalette.on-surface-variant;
                     width: 22px;
                     height: 22px;
                     x: (parent.width - self.width) / 2;
@@ -82,7 +82,7 @@ component RailItem inherits Rectangle {
 
         Text {
             text: root.text;
-            color: root.selected ? Tint.coral-ink : MaterialPalette.on-surface-variant;
+            color: root.selected ? MaterialPalette.primary : MaterialPalette.on-surface-variant;
             font-size: 12px;
             font-weight: root.selected ? 600 : 500;
             horizontal-alignment: center;
@@ -91,13 +91,15 @@ component RailItem inherits Rectangle {
         }
     }
 
-    touch := TouchArea {
+    touch := StateLayerArea {
+        color: transparent;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
 
 export component Rail inherits Rectangle {
+    accessible-role: navigation;
     /// The destinations from the top.
     in property <[NavigationItem]> items;
     /// The one at the bottom.

@@ -15,11 +15,26 @@
 export global Tr {
     // Set from Rust at startup and whenever the setting changes.
     in-out property <string> lang: "en";
+    out property <string> tabs-scroll-back: lang == "ru" ? "Предыдущие вкладки" : "Previous tabs";
+    out property <string> tabs-scroll-forward: lang == "ru" ? "Следующие вкладки" : "More tabs";
+    out property <string> submit-search: lang == "ru" ? "Найти" : "Search";
+    out property <string> retry-load: lang == "ru" ? "Повторить" : "Try again";
+    out property <string> load-results-error: lang == "ru" ? "Не удалось загрузить список" : "Could not load the list";
+    out property <string> load-search-error: lang == "ru" ? "Не удалось загрузить результаты поиска" : "Could not load search results";
+    out property <string> load-release-error: lang == "ru" ? "Не удалось загрузить релиз" : "Could not load the release";
+    out property <string> load-dubbers-error: lang == "ru" ? "Не удалось загрузить озвучки" : "Could not load the voice-overs";
+    out property <string> load-sources-error: lang == "ru" ? "Не удалось загрузить источники" : "Could not load the sources";
+    out property <string> load-episodes-error: lang == "ru" ? "Не удалось загрузить серии" : "Could not load the episodes";
+    out property <string> no-dubbers: lang == "ru" ? "Нет озвучек" : "No voice-overs available";
 
     // ---- player ----------------------------------------------------------
     out property <string> player-section: lang == "ru" ? "Плеер" : "Player";
     out property <string> play: lang == "ru" ? "Воспроизвести" : "Play";
     out property <string> pause: lang == "ru" ? "Пауза" : "Pause";
+    out property <string> playback-position: lang == "ru" ? "Позиция воспроизведения" : "Playback position";
+    out property <string> player-volume: lang == "ru" ? "Громкость" : "Volume";
+    out property <string> player-theatre: lang == "ru" ? "Режим кинотеатра" : "Theatre mode";
+    out property <string> player-fullscreen: lang == "ru" ? "Полноэкранный режим" : "Full screen";
     out property <string> back-10: lang == "ru" ? "Назад 10 с" : "Back 10s";
     out property <string> forward-10: lang == "ru" ? "Вперёд 10 с" : "Forward 10s";
     out property <string> seek-forward-opening: lang == "ru"
@@ -706,8 +721,8 @@ export global Tr {
         ? "Настраивается только в композиторе, если он поддерживает размытие окон."
         : "Configure this in your compositor if it supports window blur.";
     out property <string> appearance-glass-fallback: lang == "ru"
-        ? "Прозрачность рабочего стола недоступна. Используется тёмная стеклянная палитра."
-        : "Desktop transparency is unavailable. The app uses a dark glass palette.";
+        ? "Прозрачность рабочего стола недоступна. Используется непрозрачная тёмная палитра."
+        : "Desktop transparency is unavailable. The app uses an opaque dark palette.";
     out property <string> force-4k: lang == "ru" ? "Рендер в 4K" : "Render at 4K";
     out property <string> force-4k-hint: lang == "ru"
         ? "Апскейл всегда до 3840×2160, а не до размера окна. Картинка детальнее, видеокарте тяжелее."
@@ -785,9 +800,13 @@ export global Tr {
             : "Favourited by " + n
     }
     out property <string> not-in-list: lang == "ru" ? "Не в списке" : "Not in a list";
+    out property <string> release-list: lang == "ru" ? "Список просмотра" : "Watch list";
     out property <string> add-to-favourites: lang == "ru" ? "В избранное" : "Add to favourites";
     out property <string> remove-from-favourites: lang == "ru" ? "Убрать из избранного" : "Remove from favourites";
     out property <string> your-rating: lang == "ru" ? "Ваша оценка" : "Your rating";
+    public pure function rating-label(value: int) -> string {
+        return root.lang == "ru" ? "Оценка " + value + " из 5" : "Rate " + value + " out of 5";
+    }
     out property <string> list-watching: lang == "ru" ? "Смотрю" : "Watching";
     out property <string> list-planned: lang == "ru" ? "В планах" : "Planned";
     out property <string> list-watched: lang == "ru" ? "Просмотрено" : "Watched";
@@ -905,6 +924,15 @@ export global Tr {
     // the other one finds theirs.
     out property <string> language: lang == "ru" ? "Язык" : "Language";
     out property <string> ui-scale: lang == "ru" ? "Размер интерфейса" : "Interface size";
+    out property <string> reduce-motion: lang == "ru" ? "Всегда уменьшать анимацию" : "Always reduce motion";
+    out property <string> reduce-motion-detail: lang == "ru"
+        ? "При выключенном переключателе AniRust следует настройке системы."
+        : "When off, AniRust follows the system motion preference.";
+    public pure function accent-label(index: int) -> string {
+        return root.lang == "ru"
+            ? ["Коралловый", "Фиолетовый", "Синий", "Индиго", "Бирюзовый", "Зелёный", "Янтарный", "Розовый"][index]
+            : ["Coral", "Violet", "Blue", "Indigo", "Teal", "Green", "Amber", "Rose"][index];
+    }
     out property <string> language-system: lang == "ru" ? "Как в системе" : "System";
 
     // ---- account ---------------------------------------------------------

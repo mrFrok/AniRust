@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { MaterialPalette } from "@material";
+import { MaterialPalette, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing, Motion } from "../globals/shape.slint";
 
@@ -12,11 +12,19 @@ export component QuietButton inherits Rectangle {
     in property <image> icon;
     in property <bool> has-icon: false;
     in property <bool> enabled: true;
+    out property <bool> has-focus: touch.has-focus;
     callback clicked;
 
     height: 40px;
     width: row.preferred-width;
     border-radius: Shape.small;
+    border-width: touch.has-focus ? 2px : 0px;
+    border-color: MaterialPalette.primary;
+    forward-focus: touch;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
     background: touch.has-hover ? MaterialPalette.on-surface.with-alpha(0.08) : transparent;
     animate background { duration: Motion.standard-duration; easing: Motion.standard; }
 
@@ -47,7 +55,8 @@ export component QuietButton inherits Rectangle {
 
     opacity: root.enabled ? 1 : 0.38;
 
-    touch := TouchArea {
+    touch := StateLayerArea {
+        color: transparent;
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
