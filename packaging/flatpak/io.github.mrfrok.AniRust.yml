@@ -195,6 +195,9 @@ modules:
   - name: rust-toolchain
     buildsystem: simple
     build-options:
+      # flatpak-builder's debug-info extraction corrupts the toolchain's
+      # libLLVM; it is a build tool and is removed from the bundle anyway.
+      no-debuginfo: true
       build-args:
         - --share=network
       env:
