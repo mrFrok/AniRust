@@ -297,6 +297,7 @@ fn amd_gfx_targets() -> Option<Vec<(u32, u32, u32)>> {
 }
 
 /// KFD writes the target as `major * 10000 + minor * 100 + stepping`.
+#[cfg(target_os = "linux")]
 fn decode_gfx_target_version(value: u32) -> (u32, u32, u32) {
     (value / 10_000, (value / 100) % 100, value % 100)
 }
@@ -408,6 +409,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn kfd_target_versions_decode_to_gfx_targets() {
         assert_eq!(decode_gfx_target_version(100_302), (10, 3, 2));
