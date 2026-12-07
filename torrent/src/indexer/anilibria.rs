@@ -172,10 +172,18 @@ impl Indexer for AniLibria {
             // id; the title search below is the fallback.
         }
 
+        // English/original names are the stable ones across catalogues. The
+        // Russian localization differs between Anixart and AniLibria, and
+        // searching it can return a different "Yuusha" anime entirely.
+        let search_titles = if query.original_titles.is_empty() {
+            &query.titles
+        } else {
+            &query.original_titles
+        };
         // Only the first two names are worth asking about; a search per
         // alternative title would be noise.
         let mut releases: Vec<ReleaseDto> = Vec::new();
-        for title in query.titles.iter().take(2) {
+        for title in search_titles.iter().take(2) {
             let found = self.search_releases(title).await?;
             for release in found {
                 if releases.iter().all(|known| known.id != release.id) {
@@ -184,26 +192,23 @@ impl Indexer for AniLibria {
             }
         }
 
-        // The API's search is fuzzy; keep the releases whose names actually
-        // contain one of the requested names, then take the two closest.
+        // The API's search is fuzzy; keep only releases whose names are the
+        // same title. The old fallback to the first fuzzy results is how
+        // "Yuusha, Yamemasu" played "Yuusha ga Shinda!".
         let mut filtered: Vec<ReleaseDto> = releases
-            .iter()
+            .into_iter()
             .filter(|release| {
-                query.titles.iter().any(|title| {
-                    let title = crate::candidate::normalize(title);
-                    !title.is_empty()
-                        && release
+                search_titles.is_empty()
+                    || search_titles.iter().any(|title| {
+                        release
                             .all_names()
                             .iter()
-                            .any(|name| crate::candidate::normalize(name).contains(&title))
-                }) || query.titles.is_empty()
+                            .any(|name| crate::rank::strong_title_match(name, title))
+                    })
             })
-            .cloned()
             .collect();
-        // The fuzzy search may return nothing that passes the filter; taking
-        // its first couple of results is still better than returning nothing.
         if filtered.is_empty() {
-            filtered = releases;
+            return Ok(Vec::new());
         }
         filtered.truncate(2);
 

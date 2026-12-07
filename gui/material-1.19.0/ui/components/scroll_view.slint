@@ -105,6 +105,9 @@ export component ScrollBar {
 
 export component ScrollView {
     in property <bool> enabled: true;
+    // A mouse drag is for selecting text and pressing controls, not for
+    // panning every list in the app. Touch and the wheel still scroll.
+    in property <bool> mouse_drag_pan_enabled: false;
     out property <length> visible_width <=> flickable.width;
     out property <length> visible_height <=> flickable.height;
     in_out property <length> content_width <=> flickable.content_width;
@@ -136,6 +139,7 @@ export component ScrollView {
     flickable := Flickable {
         x: 0;
         y: 0;
+        mouse-drag-pan-enabled: root.mouse_drag_pan_enabled;
         content_y <=> vertical_bar.value;
         content_x <=> horizontal_bar.value;
         width: root.width - (root.vertical_scrollbar_policy != ScrollBarPolicy.always_off ? root.scroll_bar_size - 2 * root.scroll_bar_padding : 0);

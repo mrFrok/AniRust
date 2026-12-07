@@ -33,7 +33,7 @@ import { ConfirmSheet } from "components/confirm.slint";
 import { UpdateBanner } from "components/update-banner.slint";
 import { EngineUpdateBanner } from "components/engine-update-banner.slint";
 import { BenchCard } from "components/bench-card.slint";
-import { PickerOption, EpisodeItem, ReleaseCard, DownloadItem, Account, HistoryItem, FeedPost, LinkItem, CommentItem, NotificationItem, PersonItem, ChannelItem, CollectionItem, AccountSettings, VideoItem, EnforcementItem, DraftBlock, SuggestionItem, FranchiseItem } from "structs.slint";
+import { PickerOption, EpisodeItem, ReleaseCard, DownloadItem, Account, HistoryItem, FeedPost, PostBlock, LinkItem, CommentItem, NotificationItem, PersonItem, ChannelItem, CollectionItem, AccountSettings, VideoItem, EnforcementItem, DraftBlock, SuggestionItem, FranchiseItem } from "structs.slint";
 
 export component MainWindow inherits Window {
     default-font-family: Typography.family;
@@ -604,6 +604,12 @@ export component MainWindow inherits Window {
     /// The thread open in the sheet, if one is.
     in-out property <bool> comments-open: false;
     in property <string> comments-title;
+    /// A post opened from the feed fills the whole sheet; releases show only
+    /// their thread.
+    in property <bool> comments-post-mode: false;
+    in property <FeedPost> comments-post;
+    in property <[PostBlock]> comments-post-blocks: [];
+    in property <int> comments-post-index: -1;
     in property <[CommentItem]> comments: [];
     in property <int> comments-total: 0;
     in property <bool> comments-loading: false;
@@ -796,6 +802,7 @@ export component MainWindow inherits Window {
             select-tab(i) => { root.select-feed-tab(i); }
             toggle-subscription(i) => { root.toggle-subscription(i); }
             open-comments(i) => { root.open-post-comments(i); }
+            open-post-detail(i) => { root.open-post-comments(i); }
             report-post(i) => { root.report("post", i); }
             edit-post(i) => { root.edit-post(i); }
             pin-post(i) => { root.pin-post(i); }
@@ -1310,6 +1317,9 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
         title: root.comments-title;
+        with-post: root.comments-post-mode;
+        post: root.comments-post;
+        post-blocks: root.comments-post-blocks;
         comments: root.comments;
         total: root.comments-total;
         loading: root.comments-loading;
@@ -1324,6 +1334,7 @@ export component MainWindow inherits Window {
         draft-spoiler <=> root.comment-draft-spoiler;
 
         close => { root.close-comments(); }
+        vote-post(v) => { if (root.comments-post-index >= 0) { root.vote-post(root.comments-post-index, v); } }
         select-sort(i) => { root.select-comments-sort(i); }
         load-more => { root.load-more-comments(); }
         send => { root.send-comment(); }

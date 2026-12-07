@@ -188,6 +188,12 @@ impl ArticleBlock {
     /// Image URLs a media block carries, in order.
     #[must_use]
     pub fn media_urls(&self) -> Vec<String> {
+        self.media_refs().into_iter().map(|(url, _)| url).collect()
+    }
+
+    /// The media block's pictures with their height over width, in order.
+    #[must_use]
+    pub fn media_refs(&self) -> Vec<(String, f32)> {
         if self.kind != "media" {
             return Vec::new();
         }
@@ -197,9 +203,19 @@ impl ArticleBlock {
             .map(|items| {
                 items
                     .iter()
-                    .filter_map(|item| item.get("url").and_then(serde_json::Value::as_str))
-                    .filter(|url| !url.is_empty())
-                    .map(str::to_owned)
+                    .filter_map(|item| {
+                        let url = item.get("url").and_then(serde_json::Value::as_str)?.trim();
+                        if url.is_empty() {
+                            return None;
+                        }
+                        let width = item.get("width").and_then(serde_json::Value::as_f64);
+                        let height = item.get("height").and_then(serde_json::Value::as_f64);
+                        let ratio = width
+                            .zip(height)
+                            .filter(|(width, _)| *width > 0.0)
+                            .map_or(0.0, |(width, height)| (height / width) as f32);
+                        Some((url.to_owned(), ratio))
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -316,6 +332,38 @@ impl Article {
             .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+
+    /// Every picture in the post, in reading order, with its height over
+    /// width when the post states it.
+    #[must_use]
+    pub fn image_refs(&self) -> Vec<(String, f32)> {
+        self.payload
+            .blocks
+            .iter()
+            .filter(|block| block.kind == "media")
+            .flat_map(|block| {
+                block
+                    .data
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| {
+                        let url = item.get("url")?.as_str()?.trim();
+                        if url.is_empty() {
+                            return None;
+                        }
+                        let width = item.get("width").and_then(serde_json::Value::as_f64);
+                        let height = item.get("height").and_then(serde_json::Value::as_f64);
+                        let ratio = width
+                            .zip(height)
+                            .filter(|(width, _)| *width > 0.0)
+                            .map_or(0.0, |(width, height)| (height / width) as f32);
+                        Some((url.to_owned(), ratio))
+                    })
+            })
+            .collect()
     }
 
     /// The first picture's shape, height over width, when the post says.

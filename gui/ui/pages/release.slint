@@ -455,6 +455,9 @@ export component ReleasePage inherits Rectangle {
         // bar is drawn by hand instead, thin, and only off theatre.
         page := Flickable {
             vertical-stretch: 1;
+            // A left-button drag is for selecting words in the description,
+            // not for panning the page; the wheel and touch still scroll.
+            mouse-drag-pan-enabled: false;
             // Its own constraints, stated: left to its content, the page's
             // height would follow the body, and the body's picture follows
             // the page's height.
@@ -814,16 +817,16 @@ export component ReleasePage inherits Rectangle {
                                 font-weight: 600;
                             }
 
-                            Text {
+                            StyledText {
                                 // Measured at the width it is drawn at: a
                                 // wrapped paragraph in a layout reports the
                                 // height of one line, and the page under it
                                 // then ends too soon.
                                 min-height: description-measure.preferred-height;
-                                text: root.description;
-                                color: MaterialPalette.on-surface;
-                                font-size: 16px;
-                                wrap: word-wrap;
+                                text: @markdown("\{root.description}");
+                                default-color: MaterialPalette.on-surface;
+                                default-font-size: 16px;
+                                selectable: true;
                             }
 
                             // Chips rather than posters: a franchise can run to

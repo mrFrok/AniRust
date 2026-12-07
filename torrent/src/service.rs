@@ -367,8 +367,18 @@ impl TorrentService {
         for scored in report.candidates {
             let candidate = scored.candidate;
             if !candidate.exact {
+                // Without an original name the old, looser title match is all
+                // there is. With one, a candidate must be the same title in
+                // the script it is written in; a shared word ("Yuusha") is
+                // not enough to play a different anime.
+                let threshold = if request.query.original_titles.is_empty() {
+                    0.6
+                } else {
+                    0.85
+                };
                 if !request.query.titles.is_empty()
-                    && crate::rank::title_similarity(&candidate.parsed, &request.query.titles) < 0.6
+                    && crate::rank::title_similarity_for(&candidate.parsed, &request.query)
+                        < threshold
                 {
                     continue;
                 }

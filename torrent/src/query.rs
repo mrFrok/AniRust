@@ -143,6 +143,11 @@ pub struct SearchQuery {
     /// The release's names, most authoritative first: Russian, original,
     /// alternatives. Every one is tried against a title.
     pub titles: Vec<String>,
+    /// The original/English names. Tracks and torrents are named in those
+    /// far more consistently than in a Russian localization, which differs
+    /// between catalogues, so a title-only match is verified against these
+    /// when they exist.
+    pub original_titles: Vec<String>,
     pub year: Option<u16>,
     /// The season number when it is known. A title such as "High School DxD
     /// New" does not say "season 2", so this can be left empty and the
@@ -169,6 +174,7 @@ impl SearchQuery {
     ) -> Self {
         Self {
             titles: titles.into_iter().map(Into::into).collect(),
+            original_titles: Vec::new(),
             year: None,
             season: None,
             episode,
@@ -177,6 +183,15 @@ impl SearchQuery {
             preferred_height: None,
             range: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_original_titles(
+        mut self,
+        titles: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.original_titles = titles.into_iter().map(Into::into).collect();
+        self
     }
 
     #[must_use]

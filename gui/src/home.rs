@@ -393,9 +393,11 @@ async fn fetch(
     Ok(match source {
         Source::Tab(query) => match query {
             Query::Catalogue(filter) => releases(api.filter(&filter, page).await?),
-            Query::List(list) => releases(api.profile_list(list, page, None).await?),
+            // BookmarkSortType::NewToOldAddTime: the viewer's own additions,
+            // not the release date.
+            Query::List(list) => releases(api.profile_list(list, page, Some(1)).await?),
             Query::History => releases(api.history(page).await?),
-            Query::Favourites => releases(api.favorites(page, None).await?),
+            Query::Favourites => releases(api.favorites(page, Some(1)).await?),
             Query::Recommended => releases(
                 api.discover_recommendations(page, (page - 1).max(0))
                     .await?,
@@ -513,16 +515,15 @@ fn load(
             }
         };
         match found {
-            Found::Releases(mut releases, people, channels) => {
-                let by_update = matches!(&next, Source::Tab(Query::List(_) | Query::Favourites));
+            Found::Releases(releases, people, channels) => {
                 if page == 0 {
-                    if by_update {
-                        releases.sort_by_key(|release| std::cmp::Reverse(release_updated(release)));
-                    }
                     show_found(&window, &state, people, channels, &http);
                     show(&window, &state, releases, generation, http);
                 } else {
-                    append_releases(&state, releases, generation, &http, by_update);
+                    // Lists and favourites arrive from the server in the
+                    // chosen order, so a later page appends rather than being
+                    // re-sorted by release date.
+                    append_releases(&state, releases, generation, &http, false);
                 }
             }
             Found::Collections(mut found) => {

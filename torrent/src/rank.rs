@@ -154,6 +154,57 @@ pub fn title_similarity(parsed: &crate::candidate::ParsedTitle, titles: &[String
     best
 }
 
+/// Whether two names are the same title rather than two titles that happen
+/// to share a word. `Yuusha, Yamemasu` and `Yuusha ga Shinda!` are different
+/// anime; a fuzzy score alone does not say that.
+#[must_use]
+pub fn strong_title_match(known: &str, wanted: &str) -> bool {
+    let known = normalize(&clean_title(known));
+    let wanted = normalize(&clean_title(wanted));
+    if known.is_empty() || wanted.is_empty() {
+        return false;
+    }
+
+    let known_compact = known.replace(' ', "");
+    let wanted_compact = wanted.replace(' ', "");
+    if known_compact == wanted_compact
+        || known_compact.contains(&wanted_compact)
+        || wanted_compact.contains(&known_compact)
+    {
+        return true;
+    }
+    token_overlap(&wanted, &known) >= 0.8
+}
+
+/// Similarity against the names a title should be verified with: Russian
+/// titles for a Cyrillic candidate, the original/English ones for a Latin
+/// candidate. Using every name at once lets a candidate pass on one word of
+/// the wrong localization.
+#[must_use]
+pub fn title_similarity_for(parsed: &crate::candidate::ParsedTitle, query: &SearchQuery) -> f32 {
+    let cyrillic = |text: &str| text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let has_cyrillic = cyrillic(&parsed.clean) || parsed.parts.iter().any(|part| cyrillic(part));
+
+    let titles = if has_cyrillic {
+        let russian: Vec<String> = query
+            .titles
+            .iter()
+            .filter(|title| cyrillic(title))
+            .cloned()
+            .collect();
+        if russian.is_empty() {
+            query.titles.clone()
+        } else {
+            russian
+        }
+    } else if !query.original_titles.is_empty() {
+        query.original_titles.clone()
+    } else {
+        query.titles.clone()
+    };
+    title_similarity(parsed, &titles)
+}
+
 fn pair_similarity(query: &str, candidate: &str) -> f32 {
     let query = normalize(query);
     let candidate = normalize(candidate);
@@ -435,6 +486,38 @@ mod tests {
         let ordinary = candidate("High School DxD New [S02] BDRip 1080p | AniLibria", 100);
         let ranked = rank(vec![ordinary, exact], &query());
         assert!(ranked[0].candidate.exact);
+    }
+
+    #[test]
+    fn a_shared_word_is_not_the_same_anime() {
+        assert!(!strong_title_match("Yuusha ga Shinda!", "Yuusha, Yamemasu"));
+        assert!(!strong_title_match("Beast Tamer", "Yuusha, Yamemasu"));
+        assert!(strong_title_match(
+            "Yuusha, Yamemasu [WEBRip 1080p]",
+            "Yuusha, Yamemasu"
+        ));
+        assert!(strong_title_match(
+            "Перестану быть героем [WEB-DL 1080p]",
+            "Перестану быть героем"
+        ));
+        assert!(!strong_title_match("Герой мёртв!", "Перестану быть героем"));
+    }
+
+    #[test]
+    fn a_title_is_checked_against_the_original_name_not_a_fuzzy_union() {
+        let query = SearchQuery::new(
+            ["Перестану быть героем", "Yuusha, Yamemasu"],
+            1,
+            Voice::Dub {
+                name: "AniLibria".to_owned(),
+            },
+        )
+        .with_original_titles(["Yuusha, Yamemasu"]);
+
+        let wrong = candidate("Yuusha ga Shinda! [WEBRip 1080p] | AniLibria", 10);
+        assert!(title_similarity_for(&wrong.parsed, &query) < 0.85);
+        let right = candidate("Yuusha, Yamemasu [WEBRip 1080p] | AniLibria", 10);
+        assert!(title_similarity_for(&right.parsed, &query) >= 0.85);
     }
 
     #[test]

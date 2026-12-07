@@ -834,6 +834,21 @@ pub fn request(release: &Release, dubber: &Dubber, episode: &Episode) -> Option<
     if titles.is_empty() {
         return None;
     }
+    // Keep the Japanese/English names for the strict match. The Russian
+    // localization is what differs between the catalogue and the trackers.
+    let has_cyrillic = |text: &str| text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let mut original_titles: Vec<String> = Vec::new();
+    for title in std::iter::once(release.title_original.as_str())
+        .chain(release.title_alt.split(['\n', '\r', '/', '|']))
+    {
+        let title = title.trim();
+        if !title.is_empty()
+            && !has_cyrillic(title)
+            && !original_titles.iter().any(|known| known == title)
+        {
+            original_titles.push(title.to_owned());
+        }
+    }
     let mut parsed = titles.iter().map(|title| parse_title(title, None));
     let movie = matches!(
         release.category.name.trim().to_lowercase().as_str(),
@@ -851,6 +866,7 @@ pub fn request(release: &Release, dubber: &Dubber, episode: &Episode) -> Option<
         episode.position,
         Voice::from_dubber(&dubber.name, dubber.is_sub),
     )
+    .with_original_titles(original_titles)
     .with_year(release.year.trim().parse().ok())
     .with_season(season)
     .with_anilibria_id(anilibria_id(&episode.url));
@@ -1322,6 +1338,10 @@ mod tests {
         assert_eq!(
             request.query.titles,
             ["Название", "A Title S02", "Alternative title"]
+        );
+        assert_eq!(
+            request.query.original_titles,
+            ["A Title S02", "Alternative title"]
         );
         assert_eq!(request.query.year, Some(2025));
         assert_eq!(request.query.season, Some(2));

@@ -57,7 +57,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
 use anirust_api::{Client, EpisodeSort};
 use anirust_extract::{Registry, ResolvedStream};
@@ -897,6 +897,11 @@ fn wire_comments(window: &MainWindow, app: &Rc<App>) {
                 .as_ref()
                 .map(|r| (r.id, r.title().to_owned()));
             let Some((id, title)) = found else { return };
+            window.set_comments_post_mode(false);
+            window.set_comments_post_index(-1);
+            window.set_comments_post_blocks(slint::ModelRc::new(
+                slint::VecModel::<PostBlock>::default(),
+            ));
             comments::open(
                 &window,
                 &app.comments,
@@ -911,6 +916,14 @@ fn wire_comments(window: &MainWindow, app: &Rc<App>) {
 
     on_row!(window, app, on_open_post_comments, |window, app, index| {
         if let Some((id, title)) = feed::article_at(&app.feed, index) {
+            window.set_comments_post_mode(true);
+            window.set_comments_post_index(i32::try_from(index).unwrap_or(-1));
+            window.set_comments_post_blocks(slint::ModelRc::new(
+                slint::VecModel::<PostBlock>::default(),
+            ));
+            if let Some(post) = feed::drawn_post_at(&app.feed, index) {
+                window.set_comments_post(post);
+            }
             comments::open(
                 &window,
                 &app.comments,
@@ -920,6 +933,70 @@ fn wire_comments(window: &MainWindow, app: &Rc<App>) {
                 id,
                 &title,
             );
+
+            // The feed carries a preview. Fetch the whole article for the
+            // full-window view and put its text back into the card too.
+            let api = (*app.client).clone();
+            let feed = Rc::clone(&app.feed);
+            let http = app.http.clone();
+            let weak = window.as_weak();
+            tasks::spawn(async move { api.article(id).await }, move |result| {
+                let Ok(article) = result else {
+                    tracing::debug!("the full post could not be loaded");
+                    return;
+                };
+                let Some(window) = weak.upgrade() else { return };
+                let text = article.plain_text();
+                if let Some(mut post) = feed::drawn_post_at(&feed, index) {
+                    post.text = text.as_str().into();
+                    window.set_comments_post(post);
+                }
+                feed::set_post_text(&feed, index, &text);
+
+                // Render the article's blocks in reading order: paragraphs
+                // where they were written, pictures where they stood.
+                let mut blocks: Vec<PostBlock> = Vec::new();
+                let mut pictures: Vec<(usize, String)> = Vec::new();
+                for block in &article.payload.blocks {
+                    let text = block.plain_text();
+                    if !text.trim().is_empty() {
+                        blocks.push(PostBlock {
+                            kind: 0,
+                            text: text.into(),
+                            image: slint::Image::default(),
+                            loaded: false,
+                            ratio: 0.0,
+                        });
+                    }
+                    for (url, ratio) in block.media_refs() {
+                        pictures.push((blocks.len(), url));
+                        blocks.push(PostBlock {
+                            kind: 1,
+                            text: "".into(),
+                            image: slint::Image::default(),
+                            loaded: false,
+                            ratio,
+                        });
+                    }
+                }
+                if blocks.is_empty() {
+                    return;
+                }
+                let blocks = std::rc::Rc::new(slint::VecModel::from(blocks));
+                window.set_comments_post_blocks(slint::ModelRc::from(std::rc::Rc::clone(&blocks)));
+                for (at, url) in pictures {
+                    let blocks = std::rc::Rc::clone(&blocks);
+                    let http = http.clone();
+                    tasks::spawn(tasks::fetch_image(http, url), move |result| {
+                        let Ok(buffer) = result else { return };
+                        if let Some(mut block) = blocks.row_data(at) {
+                            block.image = slint::Image::from_rgba8(buffer);
+                            block.loaded = true;
+                            blocks.set_row_data(at, block);
+                        }
+                    });
+                }
+            });
         }
     });
 
@@ -2356,7 +2433,14 @@ fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Dur
         )
     };
 
+    let was_playing = app.playing.borrow().is_some();
     let generation = app.invalidate_play(window);
+    if was_playing {
+        // Stepping to another episode must stop the one on screen now. The
+        // next stream can take seconds to prepare, and leaving the old file
+        // playing through that reads as a button that did nothing.
+        app.bridge.stop();
+    }
 
     // Discord is told before the stream resolves, as the viewer already chose
     // what to watch: a status that only appears ten seconds later reads as a

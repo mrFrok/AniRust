@@ -11,7 +11,7 @@ import { MaterialPalette, IconButton, FilledButton, OutlineButton, CircularProgr
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
-import { CommentItem } from "../structs.slint";
+import { CommentItem, FeedPost, PostBlock } from "../structs.slint";
 import { Dropdown } from "release-parts.slint";
 import { QuietButton } from "quiet-button.slint";
 import { EmptyState } from "ui-kit.slint";
@@ -147,11 +147,11 @@ component CommentRow inherits Rectangle {
                 }
             }
 
-            if !root.item.deleted && (!root.item.spoiler || root.item.revealed): Text {
-                text: root.item.text;
-                color: MaterialPalette.on-surface;
-                font-size: Typography.body-medium-size;
-                wrap: word-wrap;
+            if !root.item.deleted && (!root.item.spoiler || root.item.revealed): StyledText {
+                text: @markdown("\{root.item.text}");
+                default-color: MaterialPalette.on-surface;
+                default-font-size: Typography.body-medium-size;
+                selectable: true;
             }
 
             // A deleted comment has nothing left to vote on or answer; its
@@ -220,8 +220,156 @@ component CommentRow inherits Rectangle {
     height: layout.preferred-height;
 }
 
+/// The post a full-screen thread is opened over: its face, body, picture and
+/// rating. Comments follow underneath in the same scroll.
+component PostDetail inherits VerticalLayout {
+    in property <FeedPost> post;
+    in property <[PostBlock]> blocks;
+    callback vote(int);
+
+    padding: Spacing.base;
+    spacing: Spacing.medium;
+    alignment: start;
+
+    HorizontalLayout {
+        spacing: Spacing.medium;
+
+        Rectangle {
+            width: 44px;
+            height: 44px;
+            border-radius: 22px;
+            background: MaterialPalette.surface-container-highest;
+            clip: true;
+
+            Image {
+                source: root.post.channel-avatar;
+                image-fit: cover;
+                width: 100%;
+                height: 100%;
+                visible: root.post.channel-avatar-loaded;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+
+            Text {
+                text: root.post.channel;
+                color: MaterialPalette.on-surface;
+                font-size: Typography.title-medium-size;
+                font-weight: Typography.title-medium-weight-em;
+                overflow: elide;
+            }
+
+            Text {
+                text: Tr.ago(root.post.minutes-ago);
+                color: MaterialPalette.on-surface-variant;
+                font-size: Typography.label-medium-size;
+            }
+        }
+    }
+
+    if root.blocks.length > 0: VerticalLayout {
+        spacing: Spacing.small;
+
+        for block in root.blocks: VerticalLayout {
+            if block.kind == 0 && block.text != "": StyledText {
+                text: @markdown("\{block.text}");
+                default-color: MaterialPalette.on-surface;
+                default-font-size: Typography.body-large-size;
+                selectable: true;
+            }
+
+            if block.kind == 1 && block.loaded: Rectangle {
+                height: clamp(
+                    (root.width - 2 * Spacing.base) * (block.ratio > 0 ? block.ratio : 0.5625),
+                    120px, 1600px);
+                border-radius: Shape.medium;
+                background: #000000;
+                clip: true;
+
+                Image {
+                    source: block.image;
+                    image-fit: contain;
+                    width: 100%;
+                    height: 100%;
+                }
+            }
+        }
+    }
+
+    if root.blocks.length == 0 && root.post.text != "": StyledText {
+        text: @markdown("\{root.post.text}");
+        default-color: MaterialPalette.on-surface;
+        default-font-size: Typography.body-large-size;
+        selectable: true;
+    }
+
+    if root.blocks.length == 0 && root.post.has-picture: Rectangle {
+        height: clamp(
+            (root.width - 2 * Spacing.base) * (root.post.picture-ratio > 0 ? root.post.picture-ratio : 0.5625),
+            120px, 1600px);
+        border-radius: Shape.medium;
+        background: #000000;
+        clip: true;
+
+        Image {
+            source: root.post.picture;
+            image-fit: contain;
+            width: 100%;
+            height: 100%;
+            visible: root.post.picture-loaded;
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: Spacing.tight;
+        cross-axis-alignment: center;
+
+        VoteArrow {
+            up: true;
+            active: root.post.my-vote == 2;
+            clicked => { root.vote(2); }
+        }
+
+        Text {
+            text: root.post.votes;
+            color: root.post.votes > 0
+                ? MaterialPalette.primary
+                : (root.post.votes < 0 ? MaterialPalette.error : MaterialPalette.on-surface-variant);
+            font-size: Typography.label-large-size;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            min-width: 20px;
+        }
+
+        VoteArrow {
+            up: false;
+            active: root.post.my-vote == 1;
+            clicked => { root.vote(1); }
+        }
+
+        Text {
+            text: root.post.comments + " " + Tr.comments;
+            color: MaterialPalette.on-surface-variant;
+            font-size: Typography.label-medium-size;
+            vertical-alignment: center;
+        }
+    }
+
+    Rectangle {
+        height: 1px;
+        background: MaterialPalette.outline-variant;
+    }
+}
+
 export component CommentsSheet inherits Rectangle {
     in property <string> title;
+    in property <bool> with-post: false;
+    in property <FeedPost> post;
+    in property <[PostBlock]> post-blocks;
     in property <[CommentItem]> comments: [];
     in property <int> total: 0;
     in property <bool> loading: false;
@@ -239,6 +387,7 @@ export component CommentsSheet inherits Rectangle {
     in-out property <bool> draft-spoiler: false;
 
     callback close();
+    callback vote-post(int);
     callback select-sort(int);
     callback load-more();
     callback send();
@@ -266,16 +415,16 @@ export component CommentsSheet inherits Rectangle {
         // held a margin away from the edges. The phone client draws these
         // as sheets from the bottom; a desktop window has room to keep them
         // whole.
-        x: parent.width - self.width - Spacing.medium;
-        y: Spacing.medium;
-        width: min(560px, parent.width - 2 * Spacing.medium);
-        height: parent.height - 2 * Spacing.medium;
-        border-radius: Shape.sheet;
-        border-width: 1px;
+        x: root.with-post ? 0px : parent.width - self.width - Spacing.medium;
+        y: root.with-post ? 0px : Spacing.medium;
+        width: root.with-post ? parent.width : min(560px, parent.width - 2 * Spacing.medium);
+        height: root.with-post ? parent.height : parent.height - 2 * Spacing.medium;
+        border-radius: root.with-post ? 0px : Shape.sheet;
+        border-width: root.with-post ? 0px : 1px;
         border-color: MaterialPalette.outline-variant;
         drop-shadow-blur: 36px;
         drop-shadow-color: #0000004D;
-        background: MaterialPalette.surface-container-low;
+        background: root.with-post ? MaterialPalette.surface-container-lowest : MaterialPalette.surface-container-low;
 
         // Swallows clicks so they do not reach the scrim behind.
         TouchArea {}
@@ -332,7 +481,7 @@ export component CommentsSheet inherits Rectangle {
             }
 
             // ---- the thread --------------------------------------------------
-            if root.loading && root.comments.length == 0: HorizontalLayout {
+            if !root.with-post && root.loading && root.comments.length == 0: HorizontalLayout {
                 vertical-stretch: 1;
                 alignment: center;
 
@@ -348,21 +497,63 @@ export component CommentsSheet inherits Rectangle {
                 }
             }
 
-            if !root.loading && root.comments.length == 0: EmptyState {
+            if !root.with-post && !root.loading && root.comments.length == 0: EmptyState {
                 vertical-stretch: 1;
                 icon: @image-url("../icons/comment.svg");
                 title: root.error != "" ? root.error : Tr.no-comments;
                 detail: "";
             }
 
-            if root.comments.length > 0: ScrollView {
+            if root.with-post || root.comments.length > 0: ScrollView {
                 vertical-stretch: 1;
+                // Dragging with the left button selects a comment, not the page.
+                mouse-drag-pan-enabled: false;
                 content-height: thread.preferred-height + Spacing.base;
 
                 thread := VerticalLayout {
-                    x: Spacing.base;
-                    width: parent.width - 2 * Spacing.base;
+                    x: max(Spacing.base, (parent.width - self.width) / 2);
+                    width: min(960px, parent.width - 2 * Spacing.base);
                     alignment: start;
+
+                    if root.with-post: PostDetail {
+                        post: root.post;
+                        blocks: root.post-blocks;
+                        vote(v) => { root.vote-post(v); }
+                    }
+
+                    if root.with-post && root.comments.length == 0 && root.loading: HorizontalLayout {
+                        alignment: center;
+                        padding: Spacing.comfortable;
+
+                        CircularProgressIndicator {
+                            indeterminate: true;
+                            width: 40px;
+                            height: 40px;
+                        }
+                    }
+
+                    if root.with-post && root.comments.length == 0 && !root.loading: VerticalLayout {
+                        padding: Spacing.comfortable;
+                        alignment: center;
+
+                        Text {
+                            text: root.error != "" ? root.error : Tr.no-comments;
+                            color: MaterialPalette.on-surface-variant;
+                            font-size: Typography.body-medium-size;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    if root.with-post && root.comments.length > 0: VerticalLayout {
+                        padding-top: Spacing.small;
+
+                        Text {
+                            text: Tr.comments-title + (root.total > 0 ? " · " + root.total : "");
+                            color: MaterialPalette.on-surface;
+                            font-size: Typography.title-medium-size;
+                            font-weight: Typography.title-medium-weight-em;
+                        }
+                    }
 
                     for item[index] in root.comments: CommentRow {
                         item: item;

@@ -173,6 +173,17 @@ export struct FeedPost {
     can-pin: bool,
 }
 
+/// One block of a whole post: a paragraph or a picture, in reading order.
+export struct PostBlock {
+    /// 0 text, 1 picture.
+    kind: int,
+    text: string,
+    image: image,
+    loaded: bool,
+    /// Height over width; 0 when the post does not say.
+    ratio: float,
+}
+
 /// Something on the release page that leads somewhere else: another release
 /// of the franchise, or a service carrying this one.
 export struct LinkItem {

@@ -80,6 +80,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("article/vote/{article_id}/{vote}"))
+                    .header("User-Agent", crate::client::ANIXART_APP_USER_AGENT)
                     .with_token(),
             )
             .await?;

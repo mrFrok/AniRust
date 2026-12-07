@@ -16,6 +16,12 @@ use crate::error::{ApiCode, Error, Result};
 /// [`ClientBuilder::base_urls`] exists for the same reason.
 pub const DEFAULT_BASE_URL: &str = "https://api-s.anixsekai.com/";
 
+/// The Android client's public identification, used only where the service
+/// refuses an honest AniRust vote. Reads, searches and playback keep the
+/// application's own name.
+pub(crate) const ANIXART_APP_USER_AGENT: &str =
+    "AnixartApp/10.0-26090418 (Android 14; SDK 34; x86_64; OnePlus NE2210; ru)";
+
 /// Value the app sends for the `API-Version` header on `search/releases`.
 /// Without it that endpoint answers with the older v1 shape.
 pub(crate) const SEARCH_API_VERSION: &str = "v2";

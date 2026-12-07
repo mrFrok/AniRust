@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-api"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "reqwest",
  "serde",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-cli"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anirust-api",
  "anirust-download",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-download"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anirust-extract",
  "futures",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-extract"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-gui"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "anirust-api",
  "anirust-download",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-player"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "dirs",
  "libloading 0.9.1",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "anirust-torrent"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",

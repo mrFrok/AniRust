@@ -54,6 +54,8 @@ component PostCard inherits Rectangle {
     in property <FeedPost> post;
     callback toggle-subscription();
     callback open-comments();
+    /// Opens the full post, with its picture and thread, on the whole window.
+    callback open-post();
     /// 1 down, 2 up; pressing the arrow already lit takes the rating back.
     callback vote(int);
     callback open-channel();
@@ -64,12 +66,17 @@ component PostCard inherits Rectangle {
 
     property <bool> confirming-delete: false;
 
-    /// Folded by default when the post is long enough to need it. Each card
-    /// keeps its own: unfolding one post is not a reason to unfold them all.
-    property <bool> expanded: false;
+    /// The feed is a preview; the whole post opens over the window.
     property <int> folded-lines: 6;
 
     background: transparent;
+
+    // The empty parts of a post open it in full; controls and selectable text
+    // stay above this and keep their own clicks.
+    open-touch := TouchArea {
+        z: -1;
+        clicked => { root.open-post(); }
+    }
 
     layout := VerticalLayout {
         padding-left: 4px;
@@ -142,24 +149,23 @@ component PostCard inherits Rectangle {
         }
 
         // ---- what it says ------------------------------------------------
-        if root.post.text != "": body := Text {
-            text: root.post.text;
-            color: MaterialPalette.on-surface;
-            font-size: Typography.body-large-size;
-            wrap: word-wrap;
-            max-lines: root.expanded ? 0 : root.folded-lines;
-            overflow: elide;
+        if root.post.text != "": StyledText {
+            text: @markdown("\{root.post.text}");
+            default-color: MaterialPalette.on-surface;
+            default-font-size: Typography.body-large-size;
+            max-lines: root.folded-lines;
+            selectable: true;
         }
 
         // Offered only when there is something folded away. Measured rather
         // than guessed from the length: a short text of long lines folds, a
         // long text of short ones may not.
-        if root.post.text != "" && (root.expanded || measure.preferred-height > folded.preferred-height + 1px): HorizontalLayout {
+        if root.post.text != "" && measure.preferred-height > folded.preferred-height + 1px: HorizontalLayout {
             alignment: start;
 
             QuietButton {
-                text: root.expanded ? Tr.show-less : Tr.show-more;
-                clicked => { root.expanded = !root.expanded; }
+                text: Tr.show-more;
+                clicked => { root.open-post(); }
             }
         }
 
@@ -315,7 +321,10 @@ component PostCard inherits Rectangle {
     // cut to the folded height, both laid out at the width the body has.
     // Invisible; they exist to be measured.
     measure := Text {
-        visible: false;
+        // Invisible but still laid out: `visible: false` gives it no
+        // preferred height, which made the fold look unneeded.
+        opacity: 0;
+        x: -10000px;
         width: root.width - 2 * Spacing.base;
         text: root.post.text;
         font-size: Typography.body-large-size;
@@ -323,7 +332,8 @@ component PostCard inherits Rectangle {
     }
 
     folded := Text {
-        visible: false;
+        opacity: 0;
+        x: -10000px;
         width: root.width - 2 * Spacing.base;
         text: root.post.text;
         font-size: Typography.body-large-size;
@@ -487,6 +497,7 @@ export component FeedPage inherits Rectangle {
     callback create-channel();
     callback create-blog();
     callback vote-post(int, int);
+    callback open-post-detail(int);
     callback sign-in();
 
     /// The channels tab: subscriptions, then suggestions, in one list.
@@ -682,6 +693,8 @@ export component FeedPage inherits Rectangle {
 
         if root.signed-in && !root.listing-channels && root.posts.length > 0: ScrollView {
             vertical-stretch: 1;
+            // A left-button drag selects the post, not the page.
+            mouse-drag-pan-enabled: false;
             content-height: column.preferred-height + 2 * Spacing.base;
 
             column := VerticalLayout {
@@ -695,6 +708,7 @@ export component FeedPage inherits Rectangle {
                     post: post;
                     toggle-subscription => { root.toggle-subscription(index); }
                     open-comments => { root.open-comments(index); }
+                    open-post => { root.open-post-detail(index); }
                     report => { root.report-post(index); }
                     edit => { root.edit-post(index); }
                     pin => { root.pin-post(index); }

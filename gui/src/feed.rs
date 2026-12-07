@@ -592,6 +592,24 @@ pub fn article_at(state: &Rc<RefCell<FeedState>>, index: usize) -> Option<(i64, 
     Some((article.id, name))
 }
 
+/// The post as the feed has already drawn it, for the full-window view.
+#[must_use]
+pub fn drawn_post_at(state: &Rc<RefCell<FeedState>>, index: usize) -> Option<FeedPost> {
+    state.borrow().posts.as_ref()?.row_data(index)
+}
+
+/// Replaces the preview the feed carries with the whole article once it has
+/// been fetched. The card and the opened sheet share the text.
+pub fn set_post_text(state: &Rc<RefCell<FeedState>>, index: usize, text: &str) {
+    let state = state.borrow();
+    if let Some(model) = &state.posts
+        && let Some(mut post) = model.row_data(index)
+    {
+        post.text = text.into();
+        model.set_row_data(index, post);
+    }
+}
+
 /// Switches between the account's own feed and the latest from everywhere.
 pub fn select_tab(
     window: &MainWindow,
