@@ -409,6 +409,9 @@ jobs:
           $p = Start-Process "$dest\anirust.exe" -ArgumentList '--version' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Application failed to start" }
           $p = Start-Process "$dest\unins000.exe" -ArgumentList $silent -Wait -PassThru
+          # Inno's uninstaller hands over to a copy in %TEMP% and exits, so
+          # the removal finishes after Start-Process returns.
+          for ($i = 0; $i -lt 30 -and (Test-Path "$dest\anirust.exe"); $i++) { Start-Sleep -Seconds 1 }
           if ($p.ExitCode -ne 0 -or (Test-Path "$dest\anirust.exe")) { throw "Uninstall failed" }
       - name: Checksums
         shell: pwsh
