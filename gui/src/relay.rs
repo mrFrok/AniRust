@@ -18,7 +18,7 @@
 //! An upstream address travels in the path, so relative addresses in a
 //! playlist resolve to the relay as they would to the CDN:
 //! `http://127.0.0.1:{port}/https/{host}/{path}?{query}`. Redirects are
-//! handed back to the player rewritten the same way, and absolute addresses
+//! handed back to the player rewritten the same way, and all addresses
 //! inside playlists are rewritten when the playlist passes through.
 
 use std::collections::BTreeMap;
@@ -95,14 +95,19 @@ pub fn start() {
             }
         };
         tracing::info!(port, "stream relay listening");
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
         loop {
             let Ok((socket, _)) = listener.accept().await else {
                 continue;
             };
             let relay = Arc::clone(&relay);
+            let Ok(permit) = SLOTS.acquire().await else {
+                break;
+            };
             tokio::spawn(async move {
-                if let Err(error) = serve(&relay, socket).await {
-                    tracing::debug!(error = format!("{error:#}"), "relay request failed");
+                let _permit = permit;
+                if serve(&relay, socket).await.is_err() {
+                    tracing::debug!("relay request failed");
                 }
             });
         }
@@ -126,10 +131,8 @@ pub fn route(url: &str, headers: BTreeMap<String, String>) -> (String, BTreeMap<
 
 /// `https://host/path?q` as the relay's own address for it.
 fn to_local(port: u16, url: &str) -> Option<String> {
+    let url = anirust_extract::media_url(url).ok()?;
     let (scheme, rest) = url.split_once("://")?;
-    if scheme != "http" && scheme != "https" || rest.is_empty() {
-        return None;
-    }
     Some(format!("http://127.0.0.1:{port}/{scheme}/{rest}"))
 }
 
@@ -140,11 +143,11 @@ fn to_upstream(target: &str) -> Option<String> {
     if (scheme != "http" && scheme != "https") || rest.is_empty() {
         return None;
     }
-    Some(format!("{scheme}://{rest}"))
+    anirust_extract::media_url(&format!("{scheme}://{rest}")).ok()
 }
 
 async fn serve(relay: &Relay, mut socket: TcpStream) -> Result<()> {
-    let head = read_head(&mut socket).await?;
+    let head = tokio::time::timeout(Duration::from_secs(10), read_head(&mut socket)).await??;
     let mut lines = head.split("\r\n");
     let request = lines.next().unwrap_or_default();
     let mut parts = request.split_whitespace();
@@ -167,8 +170,8 @@ async fn serve(relay: &Relay, mut socket: TcpStream) -> Result<()> {
     let response = fetch(&relay.upstream, &url, &headers, range.as_deref(), head_only).await;
     let response = match response {
         Ok(response) => response,
-        Err(error) => {
-            tracing::debug!(error = format!("{error:#}"), %url, "upstream unreachable");
+        Err(_) => {
+            tracing::debug!(host = ?anirust_extract::host_of(&url), "upstream unreachable");
             return respond_status(&mut socket, 502, "Bad Gateway").await;
         }
     };
@@ -179,12 +182,13 @@ async fn serve(relay: &Relay, mut socket: TcpStream) -> Result<()> {
     if status.is_redirection()
         && let Some(location) = response.headers().get(reqwest::header::LOCATION)
     {
-        let location = location.to_str().unwrap_or_default();
-        let resolved = reqwest::Url::parse(&url)
-            .and_then(|base| base.join(location))
-            .map(|u| u.to_string())
-            .unwrap_or_else(|_| location.to_owned());
-        let local = to_local(relay.port, &resolved).unwrap_or(resolved);
+        let Some(local) = location
+            .to_str()
+            .ok()
+            .and_then(|location| local_reference(relay.port, response.url(), location))
+        else {
+            return respond_status(&mut socket, 502, "Bad Gateway").await;
+        };
         let head = format!(
             "HTTP/1.1 302 Found\r\nLocation: {local}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
@@ -217,8 +221,18 @@ async fn serve(relay: &Relay, mut socket: TcpStream) -> Result<()> {
     }
 
     if playlist && !head_only {
-        let text = response.text().await.context("reading the playlist")?;
-        let text = rewrite_playlist(relay.port, &text);
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > 4 * 1024 * 1024 {
+                return respond_status(&mut socket, 502, "Bad Gateway").await;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let Some(text) = rewrite_playlist(relay.port, response.url(), std::str::from_utf8(&body)?)
+        else {
+            return respond_status(&mut socket, 502, "Bad Gateway").await;
+        };
         head.push_str(&format!("Content-Length: {}\r\n\r\n", text.len()));
         socket.write_all(head.as_bytes()).await?;
         socket.write_all(text.as_bytes()).await?;
@@ -333,37 +347,42 @@ async fn fetch(
     Err(last.map_or_else(|| anyhow!("no attempt was made"), anyhow::Error::from))
 }
 
-/// Points absolute addresses in a playlist at the relay. Relative ones need
-/// nothing: they resolve against the relay's own address.
-fn rewrite_playlist(port: u16, text: &str) -> String {
+fn local_reference(port: u16, base: &reqwest::Url, reference: &str) -> Option<String> {
+    let resolved = base.join(reference).ok()?;
+    to_local(port, resolved.as_str())
+}
+
+/// Resolve against the CDN, including root-relative segments and key URIs.
+fn rewrite_playlist(port: u16, base: &reqwest::Url, text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 256);
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            out.push_str(&to_local(port, trimmed).unwrap_or_else(|| line.to_owned()));
-        } else if trimmed.starts_with('#') && line.contains("URI=\"http") {
-            out.push_str(&rewrite_uri_attribute(port, line));
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            out.push_str(&local_reference(port, base, trimmed)?);
+        } else if trimmed.starts_with("#EXT") && line.contains("URI=\"") {
+            out.push_str(&rewrite_uri_attribute(port, base, line)?);
         } else {
             out.push_str(line);
         }
         out.push('\n');
+        if out.len() > 8 * 1024 * 1024 {
+            return None;
+        }
     }
-    out
+    Some(out)
 }
 
 /// `#EXT-X-KEY:...,URI="https://..."` with the address pointed at the relay.
-fn rewrite_uri_attribute(port: u16, line: &str) -> String {
-    let Some(start) = line.find("URI=\"").map(|at| at + 5) else {
-        return line.to_owned();
-    };
-    let Some(length) = line[start..].find('"') else {
-        return line.to_owned();
-    };
+fn rewrite_uri_attribute(port: u16, base: &reqwest::Url, line: &str) -> Option<String> {
+    let start = line.find("URI=\"")? + 5;
+    let length = line[start..].find('"')?;
     let uri = &line[start..start + length];
-    match to_local(port, uri) {
-        Some(local) => format!("{}{local}{}", &line[..start], &line[start + length..]),
-        None => line.to_owned(),
-    }
+    let local = local_reference(port, base, uri)?;
+    Some(format!(
+        "{}{local}{}",
+        &line[..start],
+        &line[start + length..]
+    ))
 }
 
 #[cfg(test)]
@@ -389,14 +408,31 @@ mod tests {
     }
 
     #[test]
-    fn absolute_addresses_in_a_playlist_are_rewritten_and_relative_ones_kept() {
+    fn unsafe_references_never_reach_the_player() {
+        let base = reqwest::Url::parse("https://cdn.example/a/list.m3u8").unwrap();
+        for uri in ["file:///tmp/x", "https://user@host/key", "custom://h/video"] {
+            assert!(local_reference(9, &base, uri).is_none());
+            assert!(rewrite_playlist(9, &base, &format!("#EXT-X-KEY:URI=\"{uri}\"")).is_none());
+        }
+        assert_eq!(
+            local_reference(9, &base, "/seg.ts").as_deref(),
+            Some("http://127.0.0.1:9/https/cdn.example/seg.ts")
+        );
+    }
+
+    #[test]
+    fn absolute_and_relative_addresses_in_a_playlist_are_rewritten() {
         let playlist = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://k.example/key\"\n#EXTINF:6,\n./seg-1.ts\n#EXTINF:6,\nhttps://cdn.example/seg-2.ts\n";
-        let out = rewrite_playlist(9, playlist);
+        let base = reqwest::Url::parse("https://cdn.example/a/list.m3u8").unwrap();
+        let out = rewrite_playlist(9, &base, playlist).unwrap();
         assert!(
             out.contains("URI=\"http://127.0.0.1:9/https/k.example/key\""),
             "{out}"
         );
-        assert!(out.contains("\n./seg-1.ts\n"), "{out}");
+        assert!(
+            out.contains("\nhttp://127.0.0.1:9/https/cdn.example/a/seg-1.ts\n"),
+            "{out}"
+        );
         assert!(
             out.contains("\nhttp://127.0.0.1:9/https/cdn.example/seg-2.ts\n"),
             "{out}"

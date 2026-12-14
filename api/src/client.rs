@@ -36,7 +36,6 @@ const RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 /// produce the payload, instead of parsing the body twice.
 #[derive(Deserialize)]
 struct Envelope<T> {
-    #[serde(default)]
     code: i32,
     #[serde(flatten)]
     payload: T,
@@ -116,6 +115,8 @@ impl ClientBuilder {
 
     pub fn build(self) -> Result<Client> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
             .timeout(self.timeout)
             .user_agent(self.user_agent.as_ref())
             .build()?;
@@ -135,10 +136,19 @@ impl ClientBuilder {
         Ok(Client {
             http,
             base_urls,
-            token: Arc::new(RwLock::new(self.token)),
+            auth: Arc::new(RwLock::new(Auth {
+                token: self.token.filter(|s| !s.trim().is_empty()),
+                generation: 0,
+            })),
+            generation: None,
             max_retries: self.max_retries,
         })
     }
+}
+
+struct Auth {
+    token: Option<String>,
+    generation: u64,
 }
 
 /// Anixart API client.
@@ -157,7 +167,8 @@ impl ClientBuilder {
 pub struct Client {
     http: reqwest::Client,
     base_urls: Vec<url::Url>,
-    token: Arc<RwLock<Option<String>>>,
+    auth: Arc<RwLock<Auth>>,
+    generation: Option<u64>,
     max_retries: u32,
 }
 
@@ -185,12 +196,12 @@ impl Client {
 
     #[must_use]
     pub fn is_authenticated(&self) -> bool {
-        self.read_token().is_some()
+        self.require_token().is_ok()
     }
 
     #[must_use]
     pub fn token(&self) -> Option<String> {
-        self.read_token()
+        self.current_auth().ok()?.token.clone()
     }
 
     /// Signs the client in, or out with `None`.
@@ -198,24 +209,56 @@ impl Client {
     /// Takes `&self` because every clone shares one token: a session that only
     /// reached the clone it was set on would be a session that works for
     /// whichever request happened to hold the right copy.
+    /// A handle from [`Self::for_session`] can change only its own session,
+    /// and is invalidated by that change.
     pub fn set_token(&self, token: Option<String>) {
-        match self.token.write() {
-            Ok(mut slot) => *slot = token,
-            // Only reachable if a thread panicked mid-write, which cannot
-            // happen here: nothing runs under this lock but an assignment.
-            Err(poisoned) => *poisoned.into_inner() = token,
+        let mut auth = self
+            .auth
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.is_none_or(|g| g == auth.generation) {
+            auth.token = token.filter(|s| !s.trim().is_empty());
+            auth.generation = auth.generation.wrapping_add(1);
         }
     }
 
-    fn read_token(&self) -> Option<String> {
-        match self.token.read() {
-            Ok(slot) => slot.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+    /// Bind background work to the current session before scheduling it.
+    /// Even signing back in with the same token invalidates this handle.
+    #[must_use]
+    pub fn for_session(&self) -> Self {
+        let mut client = self.clone();
+        client.generation.get_or_insert_with(|| {
+            self.auth
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .generation
+        });
+        client
+    }
+
+    /// Check again on the UI thread before applying a background result.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.current_auth().is_ok()
+    }
+
+    fn current_auth(&self) -> Result<std::sync::RwLockReadGuard<'_, Auth>> {
+        let auth = self
+            .auth
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.is_some_and(|g| g != auth.generation) {
+            return Err(Error::SessionChanged);
         }
+        Ok(auth)
     }
 
     pub(crate) fn require_token(&self) -> Result<()> {
-        self.read_token().map(|_| ()).ok_or(Error::Unauthenticated)
+        self.current_auth()?
+            .token
+            .as_ref()
+            .map(|_| ())
+            .ok_or(Error::Unauthenticated)
     }
 
     /// Sends a request and answers with its `code`, whatever it is.
@@ -226,7 +269,6 @@ impl Client {
     pub(crate) async fn send_code(&self, mut spec: RequestSpec) -> Result<i32> {
         #[derive(Deserialize)]
         struct Code {
-            #[serde(default)]
             code: i32,
         }
         spec.any_code = true;
@@ -259,14 +301,12 @@ impl Client {
         let base = self.base_urls.first().ok_or(Error::Status {
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
         })?;
-        let mut req = self
-            .http
-            .request(method, base.join(path.trim_start_matches('/'))?)
-            .query(query);
-        if let Some(token) = self.read_token() {
+        let url = api_url(base, path.trim_start_matches('/'))?;
+        let mut req = self.http.request(method, url).query(query);
+        if let Some(token) = &self.current_auth()?.token {
             req = req.query(&[("token", token)]);
         }
-        Ok(req.send().await?.text().await?)
+        response_text(req.send().await?).await
     }
 
     /// Starts a request. `path` is relative and must not begin with `/`, so it
@@ -292,13 +332,14 @@ impl Client {
             spec.path
         );
 
+        let generation = self.current_auth()?.generation;
         let mut last_transient: Option<Error> = None;
 
         for base in &self.base_urls {
             for attempt in 0..=self.max_retries {
-                match self.send_once(base, &spec).await {
+                match self.send_once(base, &spec, generation).await {
                     Ok(payload) => return Ok(payload),
-                    Err(err) if err.is_transient() => {
+                    Err(err) if spec.retry && err.is_transient() => {
                         tracing::debug!(
                             %base,
                             attempt,
@@ -308,7 +349,7 @@ impl Client {
                         );
                         last_transient = Some(err);
                         if attempt < self.max_retries {
-                            tokio::time::sleep(RETRY_BASE_DELAY * 2u32.pow(attempt)).await;
+                            tokio::time::sleep(RETRY_BASE_DELAY * 2u32.pow(attempt.min(6))).await;
                         }
                     }
                     Err(err) => return Err(err),
@@ -326,17 +367,22 @@ impl Client {
         &self,
         base: &url::Url,
         spec: &RequestSpec,
+        generation: u64,
     ) -> Result<T> {
-        let url = base.join(&spec.path)?;
+        let url = api_url(base, &spec.path)?;
         let mut req = self.http.request(spec.method.clone(), url);
 
         if !spec.query.is_empty() {
             req = req.query(&spec.query);
         }
-        if spec.with_token {
-            // The endpoint has already established the token exists; an
-            // anonymous client reaching here would simply omit it.
-            if let Some(token) = self.read_token() {
+        {
+            let auth = self.current_auth()?;
+            if auth.generation != generation {
+                return Err(Error::SessionChanged);
+            }
+            if spec.with_token
+                && let Some(token) = &auth.token
+            {
                 req = req.query(&[("token", token)]);
             }
         }
@@ -356,9 +402,7 @@ impl Client {
             return Err(Error::Status { status });
         }
 
-        // Read as text rather than `.json()` so a schema change can be
-        // diagnosed from the logged body instead of a packet capture.
-        let body = response.text().await?;
+        let body = response_text(response).await?;
 
         // The whole body, code and all, for a caller that judges the code
         // itself. Read without the envelope: the envelope is what takes the
@@ -374,9 +418,7 @@ impl Client {
                 if code.is_success() {
                     Ok(envelope.payload)
                 } else {
-                    // The body says more than the code does, often enough.
-                    // It carries no token: the token travels in the query.
-                    tracing::debug!(path = %spec.path, %body, "refused");
+                    tracing::debug!(%code, "refused");
                     Err(Error::Api { code })
                 }
             }
@@ -384,7 +426,7 @@ impl Client {
             // why — a rejection often replaces the payload with just a code.
             Err(source) => {
                 if let Some(code) = parse_code(&body).filter(|c| !c.is_success()) {
-                    tracing::debug!(path = %spec.path, %body, "refused");
+                    tracing::debug!(%code, "refused");
                     Err(Error::Api { code })
                 } else {
                     Err(Error::Decode { source, body })
@@ -392,6 +434,31 @@ impl Client {
             }
         }
     }
+}
+
+async fn response_text(mut response: reqwest::Response) -> Result<String> {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(Error::ResponseTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let mut text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    Ok(text)
+}
+
+fn api_url(base: &url::Url, path: &str) -> Result<url::Url> {
+    let url = base.join(path)?;
+    if url.origin() != base.origin() {
+        return Err(Error::ForeignOrigin);
+    }
+    Ok(url)
 }
 
 /// Extracts just `code`, for the case where the payload failed to decode.
@@ -448,6 +515,7 @@ pub(crate) struct RequestSpec {
     headers: Vec<(&'static str, Cow<'static, str>)>,
     body: Body,
     with_token: bool,
+    retry: bool,
     /// Hand back the body whatever its `code`, for the few endpoints that
     /// answer success with a code other than 0.
     any_code: bool,
@@ -462,8 +530,17 @@ impl RequestSpec {
             headers: Vec::new(),
             body: Body::Empty,
             with_token: false,
+            retry: true,
             any_code: false,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn no_retry(mut self) -> Self {
+        // A lost response doesn't mean the server didn't commit the change.
+        // This applies to some GETs too, and includes falling back to mirrors.
+        self.retry = false;
+        self
     }
 
     #[must_use]
@@ -521,5 +598,27 @@ impl RequestSpec {
     pub(crate) fn with_token(mut self) -> Self {
         self.with_token = true;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Client;
+
+    #[test]
+    fn a_blank_token_is_not_a_session_and_a_closed_one_stays_closed() {
+        let client = Client::builder().build().unwrap();
+        client.set_token(Some("  ".into()));
+        assert!(!client.is_authenticated());
+        assert_eq!(client.token(), None);
+
+        let late = client.for_session();
+        client.set_token(None);
+        late.set_token(Some("late".into()));
+        assert!(client.token().is_none(), "a signed-out session stays out");
+
+        client.set_token(Some("second".into()));
+        assert_eq!(client.token().as_deref(), Some("second"));
+        assert!(client.is_authenticated());
     }
 }

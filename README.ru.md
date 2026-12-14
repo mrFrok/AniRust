@@ -220,6 +220,26 @@ RuTracker и Kinozal. AniLibria работает напрямую; Rutor и Nyaa
 
 Все релизы — на [странице релизов](https://github.com/mrFrok/AniRust/releases/latest),
 рядом с каждым файлом лежит `.sha256` (`sha256sum -c ФАЙЛ.sha256`).
+Для установки и обновления через `install.sh` установите `minisign` из пакетного
+менеджера. Эти команды проверяют подпись самого установщика до запуска.
+Затем он проверяет подпись, версию и имя скачанного пакета.
+
+```sh
+(
+  set -e
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  base=https://github.com/mrFrok/AniRust/releases/latest/download
+  curl -fsSL "$base/install.sh" -o "$dir/install.sh"
+  curl -fsSL "$base/install.sh.minisig" -o "$dir/install.sh.minisig"
+  minisign -Vm "$dir/install.sh" -P RWTsVgZgS0HPjqK3vDoEBG+K19n1nsoOVdObXpaP1T3KMXa0yG/lm9d5
+  sed -n '3p' "$dir/install.sh.minisig" | grep -Ex 'trusted comment: AniRust [0-9]+\.[0-9]+\.[0-9]+: install\.sh'
+  bash "$dir/install.sh"
+)
+```
+
+Для обновления или удаления добавьте `--update` или `--uninstall` после
+`bash "$dir/install.sh"` в последней команде.
 
 | Система | Что взять |
 | --- | --- |
@@ -491,14 +511,14 @@ Slint используется по его опции GPLv3 — той, что �
 сборке и кладутся вместе со своими лицензиями. vs-mlrt — GPL-3.0; его плагины
 собираются из его исходников с нашим переводом на API 4 VapourSynth и
 поставляются с его лицензией, как и сети: RIFE (MIT) и Real-ESRGAN
-(BSD-3-Clause). Сети AnimeJaNai — CC BY-NC-SA 4.0, в поставку не входят:
-плеер скачивает их из релиза автора по запросу. Среды выполнения производителей
+(BSD-3-Clause). [Сети AnimeJaNai](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.12.6)
+автора the-database распространяются по [CC BY-NC-SA 4.0](https://github.com/the-database/mpv-AnimeJaNai/blob/3.12.6/LICENSE).
+Плеер скачивает их по запросу. [TorrServer](https://github.com/YouROK/TorrServer/tree/MatriX.152)
+также загружается отдельно ([GPLv3](https://github.com/YouROK/TorrServer/blob/MatriX.152/LICENSE)). Среды выполнения производителей
 не поставляются: TensorRT-RTX
 принадлежит NVIDIA, на условиях NVIDIA, и скачивается у NVIDIA самим
 пользователем по его запросу; OpenVINO (Apache 2.0) — так же у Intel; ROCm
 ставится из дистрибутива. Набор компонентов Material 3 в
-`gui/material-1.19.0/` (MIT) взят из
-`ui-libraries/material` репозитория slint-ui/slint на теге, совпадающем с
-версией зависимости `slint`. Пакета на crates.io у него нет, а интерфейс,
-который меняет форму, когда кто-то выставил новый тег, не проверишь.
-Используется без изменений.
+`gui/material-1.19.0/` (MIT) взят из [Slint v1.19.0](https://github.com/slint-ui/slint/tree/v1.19.0/ui-libraries/material/src).
+В локальной копии изменены настройки анимации, перетаскивание мышью и клавиатурный фокус.
+Шрифты [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1) поставляются по SIL Open Font License 1.1.

@@ -30,6 +30,15 @@ const FAILURES_TOLERATED: u32 = 3;
 
 /// Asked no faster than this, whatever the service suggests.
 const MIN_POLL: Duration = Duration::from_secs(2);
+// The service supplies signed seconds. Keep both Instant arithmetic and
+// the event loop's millisecond timer within a short-lived sign-in attempt.
+const MAX_ATTEMPT: Duration = Duration::from_secs(3600);
+
+fn timing(expires_in: i64, poll_interval: i64) -> (Duration, Duration) {
+    let lifetime = Duration::from_secs(expires_in.max(60).unsigned_abs()).min(MAX_ATTEMPT);
+    let poll = Duration::from_secs(poll_interval.max(0).unsigned_abs()).clamp(MIN_POLL, lifetime);
+    (lifetime, poll)
+}
 
 /// The attempt under way, if any.
 #[derive(Default)]
@@ -68,10 +77,10 @@ pub fn start(cx: &Context<'_>) {
     cx.window.set_qr_pin("".into());
     cx.window.set_qr_device("".into());
 
-    let api = (**cx.client).clone();
     let parts = Parts::of(cx);
-    tasks::spawn(
-        async move { api.qr_sign_in_create(&device_name()).await },
+    tasks::spawn_session(
+        cx.client,
+        |api| async move { api.qr_sign_in_create(&device_name()).await },
         move |result| {
             let Some(window) = parts.window.upgrade() else {
                 return;
@@ -102,14 +111,12 @@ pub fn start(cx: &Context<'_>) {
             window.set_qr_pin(created.pin.as_str().into());
             show(&window, "waiting");
 
-            let poll =
-                Duration::from_secs(created.poll_interval.max(0).unsigned_abs()).max(MIN_POLL);
+            let (lifetime, poll) = timing(created.expires_in, created.poll_interval);
             parts.state.borrow_mut().session = Some(Attempt {
                 key: created.key,
                 secret: created.secret,
                 poll,
-                expires: Instant::now()
-                    + Duration::from_secs(created.expires_in.max(60).unsigned_abs()),
+                expires: Instant::now() + lifetime,
                 failures: 0,
             });
             parts.ask_later(attempt, poll);
@@ -132,6 +139,7 @@ struct Parts {
     state: Rc<RefCell<State>>,
     session: Rc<RefCell<Session>>,
     client: Rc<Client>,
+    owner: Client,
     http: reqwest::Client,
 }
 
@@ -142,6 +150,7 @@ impl Parts {
             state: Rc::clone(cx.state),
             session: Rc::clone(cx.session),
             client: Rc::clone(cx.client),
+            owner: cx.client.for_session(),
             http: cx.http.clone(),
         }
     }
@@ -165,9 +174,12 @@ impl Parts {
             (current.key.clone(), current.secret.clone())
         };
 
-        let api = (*self.client).clone();
-        tasks::spawn(
-            async move { api.qr_sign_in_status(&key, &secret).await },
+        if !self.owner.is_current() {
+            return;
+        }
+        tasks::spawn_session(
+            &self.owner.clone(),
+            |api| async move { api.qr_sign_in_status(&key, &secret).await },
             move |result| self.answered(attempt, result),
         );
     }
@@ -250,6 +262,19 @@ impl Parts {
             show(&window, how);
         }
     }
+}
+
+#[test]
+fn qr_timers_are_bounded_even_for_extreme_server_values() {
+    assert_eq!(timing(i64::MAX, i64::MAX), (MAX_ATTEMPT, MAX_ATTEMPT));
+    assert_eq!(
+        timing(i64::MIN, i64::MIN),
+        (Duration::from_secs(60), MIN_POLL)
+    );
+    assert_eq!(
+        timing(120, 4),
+        (Duration::from_secs(120), Duration::from_secs(4))
+    );
 }
 
 /// The sheet's name for where an attempt stands; see `SignInSheet.qr-state`.

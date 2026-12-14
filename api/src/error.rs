@@ -76,6 +76,15 @@ pub enum Error {
     #[error("this endpoint requires a token, but the client is anonymous")]
     Unauthenticated,
 
+    #[error("the session changed during the request")]
+    SessionChanged,
+
+    #[error("the request URL is outside the configured API origin")]
+    ForeignOrigin,
+
+    #[error("API response exceeds size limit")]
+    ResponseTooLarge,
+
     #[error("http status {status}")]
     Status { status: reqwest::StatusCode },
 

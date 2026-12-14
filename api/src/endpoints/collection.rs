@@ -167,6 +167,7 @@ impl Client {
         let payload: CollectionPayload = self
             .send(
                 self.post("collectionMy/create")
+                    .no_retry()
                     .with_token()
                     .json(edit_body(title, description, private, releases)),
             )
@@ -190,6 +191,7 @@ impl Client {
         let payload: CollectionPayload = self
             .send(
                 self.post(format!("collectionMy/edit/{id}"))
+                    .no_retry()
                     .with_token()
                     .json(edit_body(title, description, private, releases)),
             )
@@ -210,6 +212,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("collectionMy/release/add/{id}"))
+                    .no_retry()
                     .query("release_id", release_id)
                     .with_token(),
             )
@@ -244,6 +247,7 @@ impl Client {
         let payload: UrlPayload = self
             .send(
                 self.post(format!("collectionMy/editImage/{id}"))
+                    .no_retry()
                     .with_token()
                     .upload(Upload {
                         part: "image",
@@ -268,7 +272,7 @@ impl Client {
 
     async fn ack_get(&self, path: String) -> Result<()> {
         self.require_token()?;
-        let _: Ack = self.send(self.get(path).with_token()).await?;
+        let _: Ack = self.send(self.get(path).no_retry().with_token()).await?;
         Ok(())
     }
 }

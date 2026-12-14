@@ -48,15 +48,33 @@ if grep -Fxq "pkgver=$version" "$recipe"; then
 fi
 
 # makepkg downloads all architecture-specific sources and computes their hashes.
+# The recipe's own arrays are dropped whole — they may be written across lines —
+# and filled in from what the downloads really are.
 awk -v version="$version" -v revision="$pkgrel" '
   /^pkgver=/ { print "pkgver=" version; next }
   /^pkgrel=/ { print "pkgrel=" revision; next }
-  /^sha256sums(_[a-zA-Z0-9_]+)?=/ { next }
+  /^sha256sums(_[a-zA-Z0-9_]+)?=/ {
+    skip = ($0 !~ /\)[[:space:]]*$/)
+    next
+  }
+  skip {
+    if ($0 ~ /\)[[:space:]]*$/) skip = 0
+    next
+  }
   { print }
 ' "$recipe" > "$source_package/PKGBUILD"
 (
   cd "$source_package"
   makepkg --geninteg >> "$scratch/aur-checksums"
+  # Never replace an already pinned dependency with a different download.
+  # Compare in source order; only release-specific SKIP entries are variable.
+  grep -Eo '[0-9a-f]{64}|SKIP' "$recipe" > "$scratch/expected"
+  grep -Eo '[0-9a-f]{64}' "$scratch/aur-checksums" > "$scratch/actual"
+  paste "$scratch/expected" "$scratch/actual" | awk '
+    NF != 2 || ($1 != "SKIP" && $1 != $2) {
+      print "AUR source checksum mismatch at position " NR > "/dev/stderr"
+      exit 1
+    }'
   cat "$scratch/aur-checksums" >> PKGBUILD
   makepkg --printsrcinfo > .SRCINFO
 )
@@ -111,6 +129,8 @@ class Anirust < Formula
     libexec.install "target/release/anirust"
     (bin/"anirust").write_env_script libexec/"anirust", ANIRUST_LAUNCHER: opt_bin/"anirust"
     bin.install "target/release/anirust-cli"
+    system "sh", "packaging/notices.sh", "#{share}/licenses/anirust"
+    (share/"licenses/anirust").install "LICENSE"
     (share/"applications").install "packaging/linux/$app_id.desktop"
     (share/"icons/hicolor/scalable/apps").install "packaging/icons/anirust.svg" => "$app_id.svg"
   end

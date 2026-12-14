@@ -143,6 +143,7 @@ impl Client {
         let payload: AddedPayload = self
             .send(
                 self.post(format!("{segment}/comment/add/{id}"))
+                    .no_retry()
                     .with_token()
                     .json(json!({
                         "message": message,
@@ -170,6 +171,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("{segment}/comment/edit/{comment_id}"))
+                    .no_retry()
                     .with_token()
                     .json(json!({ "message": message, "spoiler": spoiler })),
             )
@@ -186,6 +188,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("{segment}/comment/delete/{comment_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -207,6 +210,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("{segment}/comment/vote/{comment_id}/{vote}"))
+                    .no_retry()
                     .header("User-Agent", crate::client::ANIXART_APP_USER_AGENT)
                     .with_token(),
             )
@@ -249,6 +253,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("{segment}/comment/process/{comment_id}"))
+                    .no_retry()
                     .with_token()
                     .json(serde_json::to_value(decision).unwrap_or_default()),
             )

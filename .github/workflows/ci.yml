@@ -15,16 +15,16 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
       - name: libmpv and the windowing libraries
         run: sudo apt-get update && sudo apt-get install -y libmpv-dev libxkbcommon-dev libfontconfig-dev
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       # The release builds through these; a typo in one should fail here, not
       # on the tag.
       - name: Packaging scripts
@@ -37,42 +37,55 @@ jobs:
             esac
           done
           python3 -m py_compile packaging/mlrt/*.py
+      # The helper every packaging script sources to download: a pinned
+      # digest, and no half-written file where a later cached build would
+      # take it for a whole one.
+      - name: verified-fetch.sh
+        run: bash tests/verified-fetch.sh
       # The installer people pipe into bash: ShellCheck, which the runner
       # image carries, at every severity.
       - name: install.sh
         run: |
           bash -n install.sh
           shellcheck install.sh
+          bash tests/installer-signature.sh
 
   macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: brew install mpv
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: |
-          export LIBRARY_PATH="$(brew --prefix)/lib:$LIBRARY_PATH"
-          cargo build --workspace
-      - run: cargo test -p anirust-api
+          brew_prefix=$(brew --prefix)
+          export LIBRARY_PATH="$brew_prefix/lib:${LIBRARY_PATH:-}"
+          cargo build --locked --workspace
+          cargo test --locked -p anirust-gui --bin anirust -- runtimes::tests update::tests progress::tests
+      - run: cargo test --locked -p anirust-api -p anirust-download -p anirust-extract -p anirust-torrent
+      # The packaging scripts download on macOS too, with shasum instead of
+      # sha256sum: the helper's other branch runs here, not on Linux.
+      - name: verified-fetch.sh
+        run: bash tests/verified-fetch.sh
 
   windows:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
       - name: libmpv
         shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: ./packaging/windows/fetch-libmpv.ps1 -Destination mpv
       - name: Build
         shell: pwsh
         run: |
           $env:MPV_SOURCE = "$PWD\mpv"
           $env:LIB = "$PWD\mpv;$env:LIB"
-          cargo build --workspace
-      - run: cargo test -p anirust-api
+          $env:PATH = "$PWD\mpv;$env:PATH"
+          cargo build --locked --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p anirust-gui --bin anirust -- runtimes::tests update::tests progress::tests
+      - run: cargo test --locked -p anirust-api -p anirust-download -p anirust-extract -p anirust-torrent

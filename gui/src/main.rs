@@ -158,10 +158,21 @@ fn main() -> Result<()> {
     let bridge = Rc::new(VideoBridge::new(player).context("creating the video bridge")?);
 
     bridge
-        .attach(&window, |window, frame| {
-            window.set_video_frame(frame);
-            window.set_has_video(true);
-        })
+        .attach(
+            &window,
+            |window, frame| {
+                window.set_video_frame(frame);
+                window.set_has_video(true);
+            },
+            |window| {
+                // The texture behind this image is borrowed, not copied, and
+                // the context that made it is about to be torn down along with
+                // the names in it. An empty image is what keeps a later frame
+                // — in a re-created context, say — from sampling a name that no
+                // longer means the video.
+                window.set_video_frame(slint::Image::default());
+            },
+        )
         .context("attaching video to the window")?;
 
     let http = reqwest_client();
@@ -460,7 +471,44 @@ fn wire_account(window: &MainWindow, app: &Rc<App>) {
     window.on_sign_out(move || {
         let Some(window) = weak.upgrade() else { return };
         session::sign_out(&window, &app.account, &app.client);
+        clear_account_screens(&window, &app);
     });
+}
+
+/// Takes everything one account's pages left behind off the screen: the next
+/// person to sign in must not meet it, even for the moment before a page
+/// reads its own.
+fn clear_account_screens(window: &MainWindow, app: &App) {
+    qr::stop(&app.qr);
+    *app.pending.borrow_mut() = Default::default();
+    *app.people.borrow_mut() = Default::default();
+    *app.notifications.borrow_mut() = Default::default();
+    *app.email_change.borrow_mut() = Default::default();
+    *app.admin.borrow_mut() = Default::default();
+    *app.collections.borrow_mut() = Default::default();
+    *app.reports.borrow_mut() = Default::default();
+    *app.standing.borrow_mut() = Default::default();
+    *app.editor.borrow_mut() = Default::default();
+    *app.comments.borrow_mut() = Default::default();
+    channel_admin::reset(window);
+    window.set_admin_open(false);
+    window.set_collection_picker_open(false);
+    window.set_collection_open(false);
+    window.set_collection_editor_open(false);
+    window.set_collection_draft_title("".into());
+    window.set_collection_draft_description("".into());
+    window.set_collection_draft_private(false);
+    window.set_results(Default::default());
+    window.set_my_collection_titles(Default::default());
+    window.set_report_open(false);
+    window.set_report_reasons(Default::default());
+    window.set_enforcements(Default::default());
+    window.set_editor_open(false);
+    window.set_editor_blocks(Default::default());
+    window.set_editor_channels(Default::default());
+    window.set_comments_open(false);
+    window.set_comments(Default::default());
+    feed::reset(window, &app.feed);
 }
 
 /// Puts what was chosen last time on screen, and keeps the file level with it.
@@ -2911,15 +2959,16 @@ async fn try_url(
     url: String,
     failures: &mut Vec<String>,
 ) -> Option<ResolvedStream> {
-    match resolve_url(registry, url.clone()).await {
+    let host = anirust_extract::host_of(&url).unwrap_or_default();
+    match resolve_url(registry, url).await {
         Ok(stream) if stream.best().is_some() => Some(stream),
         Ok(_) => {
-            failures.push(format!("{url}: nothing playable"));
+            failures.push(format!("{host}: nothing playable"));
             None
         }
-        Err(error) => {
-            tracing::warn!(%url, %error, "source failed, trying the next");
-            failures.push(format!("{url}: {error}"));
+        Err(_) => {
+            tracing::warn!(%host, "source failed, trying the next");
+            failures.push(format!("{host}: source unavailable"));
             None
         }
     }
@@ -2969,7 +3018,7 @@ fn start(
     let best = stream
         .best()
         .context("resolved a stream with no renditions")?;
-    tracing::info!(url = %best.url, height = best.height, "resolved");
+    tracing::info!(host = ?anirust_extract::host_of(&best.url), height = best.height, "resolved");
 
     let is_torrent = active.torrent.is_some();
     let (url, headers) = if is_torrent {
@@ -3046,7 +3095,7 @@ fn poll_torrent_start(window: &MainWindow, app: &Rc<App>, status: &anirust_playe
         let settled = start.opened_at.elapsed() >= Duration::from_secs(10);
         if settled && status.load_failures != start.load_failures {
             tracing::warn!(
-                url = %start.url,
+                host = ?anirust_extract::host_of(&start.url),
                 failures = status.load_failures,
                 "TorrServer file load failed; falling back"
             );
@@ -3056,7 +3105,7 @@ fn poll_torrent_start(window: &MainWindow, app: &Rc<App>, status: &anirust_playe
         }
         if start.opened_at.elapsed() >= Duration::from_secs(25) {
             tracing::warn!(
-                url = %start.url,
+                host = ?anirust_extract::host_of(&start.url),
                 "TorrServer file did not load in time; falling back"
             );
             drop(pending);
@@ -3163,6 +3212,7 @@ async fn resolve_url(registry: &Registry, url: String) -> Result<ResolvedStream>
         return Ok(registry.resolve(&url).await?);
     }
 
+    let url = anirust_extract::media_url(&url)?;
     Ok(ResolvedStream {
         variants: vec![anirust_extract::StreamVariant {
             height: anirust_extract::UNKNOWN_HEIGHT,

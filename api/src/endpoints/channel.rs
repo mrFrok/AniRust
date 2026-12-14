@@ -231,6 +231,7 @@ impl Client {
         let payload: ChannelPayload = self
             .send(
                 self.post("channel/create")
+                    .no_retry()
                     .with_token()
                     .json(serde_json::to_value(settings).unwrap_or_default()),
             )
@@ -245,7 +246,7 @@ impl Client {
     pub async fn blog_create(&self) -> Result<Channel> {
         self.require_token()?;
         let payload: ChannelPayload = self
-            .send(self.post("channel/blog/create").with_token())
+            .send(self.post("channel/blog/create").no_retry().with_token())
             .await?;
         Ok(payload.channel)
     }
@@ -258,6 +259,7 @@ impl Client {
         let payload: ChannelPayload = self
             .send(
                 self.post(format!("channel/edit/{id}"))
+                    .no_retry()
                     .with_token()
                     .json(serde_json::to_value(settings).unwrap_or_default()),
             )
@@ -375,6 +377,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("channel/{id}/permission/manage"))
+                    .no_retry()
                     .with_token()
                     .json(json!({ "target_profile_id": profile_id, "permission": permission })),
             )
@@ -422,6 +425,7 @@ impl Client {
         let payload: BlockPayload = self
             .send(
                 self.post(format!("channel/{id}/block/manage"))
+                    .no_retry()
                     .with_token()
                     .json(serde_json::to_value(block).unwrap_or_default()),
             )
@@ -433,7 +437,7 @@ impl Client {
 
     async fn ack_post(&self, path: String) -> Result<()> {
         self.require_token()?;
-        let _: Ack = self.send(self.post(path).with_token()).await?;
+        let _: Ack = self.send(self.post(path).no_retry().with_token()).await?;
         Ok(())
     }
 
@@ -446,7 +450,7 @@ impl Client {
     ) -> Result<String> {
         self.require_token()?;
         let payload: UrlPayload = self
-            .send(self.post(path).with_token().upload(Upload {
+            .send(self.post(path).no_retry().with_token().upload(Upload {
                 part: "image",
                 file_name: file_name.to_owned(),
                 mime,

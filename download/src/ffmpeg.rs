@@ -38,6 +38,92 @@ pub struct Ffmpeg {
     program: PathBuf,
 }
 
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn failing_remux_cannot_truncate_previous_download_or_part_file() {
+    use anirust_extract::{ResolvedStream, StreamKind, StreamVariant};
+    use std::os::unix::fs::PermissionsExt;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("data"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("mock-remux");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nfor last do :; done\nprintf partial > \"$last\"\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dest = dir.path().join("saved.mp4");
+    let part = dest.with_extension("part");
+    std::fs::write(&dest, "previous").unwrap();
+    std::fs::write(&part, "other job").unwrap();
+    let stream = ResolvedStream {
+        variants: vec![StreamVariant {
+            url: server.uri(),
+            height: 720,
+            kind: StreamKind::Progressive,
+        }],
+        ..Default::default()
+    };
+    let download = crate::Download::new(reqwest::Client::new(), Ffmpeg { program });
+    let result = download.save(&stream, &dest, |_| {}).await;
+    assert!(matches!(
+        result,
+        Err(crate::Error::Ffmpeg(FfmpegError::Failed(_)))
+    ));
+    assert_eq!(std::fs::read(dest).unwrap(), b"previous");
+    assert_eq!(std::fs::read(part).unwrap(), b"other job");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 3);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn long_diagnostics_are_drained_and_only_the_tail_is_kept() {
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "head -c 1048576 /dev/zero >&2; printf 'end' >&2; exit 1",
+    ]);
+    let result = tokio::time::timeout(Duration::from_secs(10), Ffmpeg::run(command, None))
+        .await
+        .expect("draining diagnostics must not deadlock");
+    let Err(FfmpegError::Failed(message)) = result else {
+        panic!("expected a diagnostic");
+    };
+    assert!(message.ends_with("end"));
+    assert!(message.len() <= 8192);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn cancellation_interrupts_a_running_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let mut command = Command::new("sh");
+    command
+        .current_dir(dir.path())
+        .args(["-c", "touch started; exec sleep 30"]);
+    let stop = AtomicBool::new(false);
+    let cancel = async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(Ffmpeg::run(command, Some(&stop)), cancel)
+    })
+    .await
+    .expect("cancellation must not wait for normal exit");
+    assert!(matches!(result, Err(FfmpegError::Cancelled)));
+}
+
 impl Ffmpeg {
     /// Finds ffmpeg on the system, or on `ANIRUST_FFMPEG`.
     ///
@@ -71,8 +157,10 @@ impl Ffmpeg {
 
     /// Copies the streams of `source` into an MP4 at `destination`.
     pub async fn remux(&self, source: &Path, destination: &Path) -> Result<(), FfmpegError> {
-        let output = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .arg("-y")
+            .arg("-nostdin")
             .arg("-loglevel")
             .arg("error")
             // The joined segments have no container header of their own, so
@@ -85,25 +173,8 @@ impl Ffmpeg {
             // for something that will be watched off a disk.
             .arg("-movflags")
             .arg("+faststart")
-            .arg(destination)
-            .output()
-            .await
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    FfmpegError::NotFound
-                } else {
-                    FfmpegError::Spawn(error)
-                }
-            })?;
-
-        if output.status.success() {
-            return Ok(());
-        }
-
-        let message = String::from_utf8_lossy(&output.stderr);
-        Err(FfmpegError::Failed(
-            message.lines().last().unwrap_or("no output").to_owned(),
-        ))
+            .arg(destination);
+        Self::run(command, None).await
     }
 
     /// Puts the picture from `picture` together with every sound and
@@ -149,8 +220,16 @@ impl Ffmpeg {
         if let Some(fps) = fps {
             command.arg("-r:v:0").arg(fps.to_string());
         }
+        command.arg(destination);
+        Self::run(command, Some(stop)).await
+    }
+
+    async fn run(mut command: Command, stop: Option<&AtomicBool>) -> Result<(), FfmpegError> {
+        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(FfmpegError::Cancelled);
+        }
         let mut child = command
-            .arg(destination)
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -164,12 +243,26 @@ impl Ffmpeg {
 
         let mut stderr = child.stderr.take().expect("ffmpeg stderr is piped");
         let diagnostics = async {
-            let mut output = Vec::new();
-            stderr.read_to_end(&mut output).await?;
+            // Drain the pipe even after reaching the limit, or ffmpeg can
+            // block on a full pipe. Only the final diagnostic is displayed.
+            const LIMIT: usize = 8192;
+            let mut output = Vec::with_capacity(LIMIT);
+            let mut buf = [0; 4096];
+            loop {
+                let n = stderr.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                output.drain(..(output.len() + n).saturating_sub(LIMIT));
+                output.extend_from_slice(&buf[..n]);
+            }
             Ok::<_, std::io::Error>(output)
         };
-        let mut poll = tokio::time::interval(Duration::from_millis(100));
         let cancelled = async {
+            let Some(stop) = stop else {
+                return std::future::pending::<()>().await;
+            };
+            let mut poll = tokio::time::interval(Duration::from_millis(100));
             while !stop.load(Ordering::Relaxed) {
                 poll.tick().await;
             }

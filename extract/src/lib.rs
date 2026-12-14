@@ -206,6 +206,8 @@ pub struct SubtitleTrack {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExtractError {
+    #[error("expected an HTTP(S) media URL without credentials")]
+    InvalidMediaUrl,
     #[error("no extractor is registered for host `{host}`")]
     UnsupportedHost { host: String },
 
@@ -294,7 +296,7 @@ impl Registry {
 
     /// Resolves an embed URL to a playable stream.
     pub async fn resolve(&self, embed_url: &str) -> Result<ResolvedStream> {
-        let embed_url = clean_embed_url(embed_url);
+        let embed_url = media_url(&clean_embed_url(embed_url))?;
         let embed_url = embed_url.as_str();
         let host = host_of(embed_url).ok_or_else(|| ExtractError::NoHost {
             url: embed_url.to_owned(),
@@ -306,6 +308,13 @@ impl Registry {
 
         tracing::debug!(host = %host, extractor = extractor.name(), "resolving embed");
         let mut stream = extractor.resolve(embed_url).await?;
+        stream.variants.retain_mut(|variant| {
+            let Ok(url) = media_url(&variant.url) else {
+                return false;
+            };
+            variant.url = url;
+            true
+        });
         stream.normalize();
 
         if stream.variants.is_empty() {
@@ -338,6 +347,19 @@ pub fn clean_embed_url(url: &str) -> String {
     let url = url.trim();
     let end = url.find(['"', '\'', ' ', '<', '>']).unwrap_or(url.len());
     url[..end].to_owned()
+}
+
+/// Only network sources may come from the catalogue or an extractor.
+pub fn media_url(raw: &str) -> Result<String> {
+    let url = url::Url::parse(&with_scheme(raw)).map_err(|_| ExtractError::InvalidMediaUrl)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ExtractError::InvalidMediaUrl);
+    }
+    Ok(url.into())
 }
 
 /// Host of a URL, lowercased and stripped of `www.`.
@@ -374,6 +396,21 @@ pub(crate) fn origin_of(url: &url::Url) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_media_cannot_name_a_local_file_or_supply_credentials() {
+        for value in [
+            "/tmp/a",
+            "file:///a",
+            "https://user@example.com/a",
+            "custom://host/a",
+        ] {
+            assert!(super::media_url(value).is_err());
+        }
+        assert_eq!(
+            super::media_url("//example.org/a?q=1").unwrap(),
+            "https://example.org/a?q=1"
+        );
+    }
 
     #[test]
     fn an_embed_url_loses_the_rest_of_its_iframe_tag() {

@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+tempfile = "3"
 anirust-extract.workspace = true
 futures.workspace = true
 reqwest.workspace = true
@@ -16,3 +17,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "rt", "sync"] }
 tracing.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+wiremock = "0.6"

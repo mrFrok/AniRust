@@ -3,9 +3,10 @@
 # system, installs it for the current user, offers the system packages the
 # player wants for the GPU it finds, and updates or removes it later.
 #
-#   curl -fsSL https://raw.githubusercontent.com/mrFrok/AniRust/main/install.sh | bash
-#   ... | bash -s -- --update
-#   ... | bash -s -- --uninstall [--purge]
+# Verify install.sh with minisign first (see README).
+#   bash install.sh
+#   bash install.sh --update
+#   bash install.sh --uninstall [--purge]
 #
 # Options:
 #   --update            install the latest release over the installed one
@@ -114,8 +115,7 @@ sha256_of() {
     fi
 }
 
-# Against the .sha256 the release publishes beside every file, and, when
-# minisign is installed, against the release key's signature as well.
+# The checksum detects corruption; only the pinned key authenticates the release.
 verify_asset() { # file
     local file="$1" expected actual
     fetch "$(asset_url "$(basename "$file").sha256")" "$file.sha256" 2>/dev/null ||
@@ -127,13 +127,14 @@ verify_asset() { # file
     [ -n "$actual" ] || err "sha256sum or shasum is needed to check the download"
     [ "$actual" = "$expected" ] || err "$(basename "$file") does not match its checksum — not installing it"
     ok "Checksum verified"
-    if command -v minisign &>/dev/null &&
-        fetch "$(asset_url "$(basename "$file").minisig")" "$file.minisig" 2>/dev/null; then
-        printf '%s\n' "untrusted comment: AniRust release key" \
-            "RWTsVgZgS0HPjqK3vDoEBG+K19n1nsoOVdObXpaP1T3KMXa0yG/lm9d5" > "$file.pub"
-        minisign -V -q -p "$file.pub" -m "$file" || err "$(basename "$file") is not signed by the AniRust release key"
-        ok "Signature verified"
-    fi
+    fetch "$(asset_url "$(basename "$file").minisig")" "$file.minisig" ||
+        err "Could not download the signature for $(basename "$file")"
+    printf '%s\n' "untrusted comment: AniRust release key" \
+        "RWTsVgZgS0HPjqK3vDoEBG+K19n1nsoOVdObXpaP1T3KMXa0yG/lm9d5" > "$file.pub"
+    minisign -V -q -p "$file.pub" -m "$file" || err "$(basename "$file") is not signed by the AniRust release key"
+    [ "$(sed -n '3p' "$file.minisig")" = "trusted comment: AniRust $VERSION: $(basename "$file")" ] ||
+        err "Signature is for a different file or release"
+    ok "Signature verified"
 }
 
 latest_version() {
@@ -183,7 +184,7 @@ detect_system() {
 
 is_musl() {
     case "$(getconf GNU_LIBC_VERSION 2>/dev/null)" in 'glibc '*) return 1 ;; esac
-    [ -e "/lib/ld-musl-$(uname -m).so.1" ] || { ldd --version 2>&1 || true; } | grep -qi musl
+    [ -e "/lib/ld-musl-$(uname -m).so.1" ] || grep -qi musl <<<"$(ldd --version 2>&1 || true)"
 }
 
 # glibc's version as a number: 2.39 -> 239.
@@ -284,7 +285,7 @@ install_command() { # pm
 installed() { # pm package
     case "$1" in
         pacman) pacman -Q "$2" &>/dev/null ;;
-        apt) dpkg-query -W -f='${Status}' "$2" 2>/dev/null | grep -q "install ok installed" ;;
+        apt) [ "$(dpkg-query -W -f='${Status}' "$2" 2>/dev/null)" = "install ok installed" ] ;;
         dnf | zypper) rpm -q "$2" &>/dev/null ;;
         xbps) xbps-query "$2" &>/dev/null ;;
         apk) apk info -e "$2" &>/dev/null ;;
@@ -393,12 +394,19 @@ install_desktop_entry() { # exe
     local apps="$DATA_HOME/applications" icons="$DATA_HOME/icons/hicolor/scalable/apps" tmp
     mkdir -p "$apps" "$icons"
     tmp="$(mktemp)"
-    if fetch "$(raw_url "packaging/linux/$APP_ID.desktop")" "$tmp" 2>/dev/null; then
-        sed "s|^Exec=anirust %u|Exec=\"$1\" %u|" "$tmp" > "$apps/$APP_ID.desktop"
+    if fetch "$(raw_url "packaging/linux/$APP_ID.desktop")" "$tmp" 2>/dev/null &&
+        [ "$(sha256_of "$tmp")" = 5ec162600363123a4fa2b624308b4ef6baa7e6e5457671daa7d844c6360d1f1c ]; then
+        ANIRUST_EXE="$1" awk '
+            /^Exec=anirust %u$/ { print "Exec=\"" ENVIRON["ANIRUST_EXE"] "\" %u"; next }
+            { print }
+        ' "$tmp" > "$apps/$APP_ID.desktop"
     else
-        warn "The desktop entry could not be fetched; the program writes it on first start"
+        warn "The desktop entry could not be verified; the program writes it on first start"
     fi
-    fetch "$(raw_url packaging/icons/anirust.svg)" "$icons/$APP_ID.svg" 2>/dev/null || true
+    if fetch "$(raw_url packaging/icons/anirust.svg)" "$tmp" 2>/dev/null &&
+        [ "$(sha256_of "$tmp")" = c4f3d6329be99a9724653e7372e15d4f280bca47d6189ec216e0d7b6afa23577 ]; then
+        install -m644 "$tmp" "$icons/$APP_ID.svg"
+    fi
     rm -f "$tmp"
     if command -v update-desktop-database &>/dev/null; then
         update-desktop-database "$apps" 2>/dev/null || true
@@ -416,49 +424,102 @@ link_into_bin() { # target name
 
 write_marker() { # kind
     mkdir -p "$PREFIX"
-    printf 'package=%s\nversion=%s\n' "$1" "$VERSION" > "$MARKER"
+    local marker
+    marker=$(mktemp "$PREFIX/.marker.XXXXXXXX") || err "Could not stage installation information"
+    if ! printf 'package=%s\nversion=%s\n' "$1" "$VERSION" > "$marker" ||
+        ! mv -f "$marker" "$MARKER"; then
+        rm -f "$marker"
+        err "Could not save installation information"
+    fi
 }
 
-install_tarball() {
+# The GUI updater locks the same directory. Keeping the descriptor open
+# across the whole transaction also releases the lock on abrupt termination.
+lock_installation() {
+    local dir="$PREFIX"
+    [ "$OS" != macos ] || dir="$HOME/Applications"
+    mkdir -p "$dir"
+    exec 9< "$dir"
+    if command -v flock &>/dev/null; then
+        flock -n 9 || err "Another installation is in progress"
+    elif command -v perl &>/dev/null; then
+        perl -MFcntl=:flock -e 'open my $d, "<&=9" or die; flock($d, LOCK_EX | LOCK_NB) or die' ||
+            err "Could not lock the installation directory"
+    else
+        err "Install flock or perl to lock the installation directory"
+    fi
+}
+
+# Both paths must be on the same filesystem. Never discard an interrupted
+# installation's only remaining copy.
+replace_directory() {
+    local fresh="$1" target="$2" backup="$2.anirust-previous"
+    [ -d "$fresh" ] && [ ! -L "$fresh" ] || err "Missing staged application"
+    [ ! -L "$target" ] && [ ! -L "$backup" ] || err "Unexpected installation symlink"
+    if [ -e "$backup" ]; then
+        if [ -e "$target" ]; then
+            # Both present means the last run finished the swap and stopped
+            # before removing its backup: the installed copy is the complete
+            # one.
+            rm -rf "$backup" || err "Could not remove the stale backup $backup"
+        else
+            mv "$backup" "$target" || err "Could not restore $target"
+        fi
+    fi
+    if [ -e "$target" ]; then
+        [ -d "$target" ] || err "Not an installation directory: $target"
+        # With an atomic exchange the previous copy ends up in the caller's
+        # private staging directory. Older mv and macOS use the backup below.
+        if mv --exchange --no-copy -T "$fresh" "$target" 2>/dev/null; then
+            return
+        fi
+        mv "$target" "$backup" || err "Could not back up $target"
+    fi
+    if ! mv "$fresh" "$target"; then
+        if [ -d "$backup" ]; then
+            mv "$backup" "$target" || err "Restore the previous installation from $backup"
+        fi
+        err "Could not install $target"
+    fi
+    rm -rf "$backup"
+}
+
+install_tarball() (
     case "$ARCH" in x86_64 | aarch64) ;; *) err "The Linux archives are built for x86_64 and aarch64" ;; esac
     local name tmp
     name="$(tarball_name)"
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"; trap - RETURN' RETURN
+    mkdir -p "$PREFIX"
+    tmp="$(mktemp -d "$PREFIX/.install.XXXXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
     info "Downloading $name.tar.gz…"
     fetch "$(asset_url "$name.tar.gz")" "$tmp/$name.tar.gz" || err "Could not download $name.tar.gz"
     verify_asset "$tmp/$name.tar.gz"
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
-    mkdir -p "$PREFIX"
-    # Swapped in whole, so a failed copy never leaves half of each version.
-    rm -rf "$PREFIX/app.new" "$PREFIX/app.old"
-    mv "$tmp/$name" "$PREFIX/app.new"
-    [ -d "$PREFIX/app" ] && mv "$PREFIX/app" "$PREFIX/app.old"
-    mv "$PREFIX/app.new" "$PREFIX/app"
-    rm -rf "$PREFIX/app.old"
+    [ -x "$tmp/$name/anirust" ] || err "Archive has no launcher"
+    replace_directory "$tmp/$name" "$PREFIX/app"
     link_into_bin "$PREFIX/app/anirust" anirust
     link_into_bin "$PREFIX/app/anirust-cli" anirust-cli
     install_desktop_entry "$PREFIX/app/anirust"
     write_marker tarball
-}
+)
 
-install_appimage() {
+install_appimage() (
     [ "$ARCH" = x86_64 ] || err "The AppImage is built for x86_64 only"
     local name="AniRust-$VERSION-x86_64.AppImage" tmp
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"; trap - RETURN' RETURN
+    mkdir -p "$PREFIX"
+    tmp="$(mktemp -d "$PREFIX/.install.XXXXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
     info "Downloading $name…"
     fetch "$(asset_url "$name")" "$tmp/$name" || err "Could not download $name"
     verify_asset "$tmp/$name"
     chmod 755 "$tmp/$name"
-    mkdir -p "$PREFIX"
     mv -f "$tmp/$name" "$PREFIX/AniRust.AppImage"
     link_into_bin "$PREFIX/AniRust.AppImage" anirust
     install_desktop_entry "$PREFIX/AniRust.AppImage"
     write_marker appimage
-}
+)
 
-install_flatpak() {
+install_flatpak() (
     [ "$ARCH" = x86_64 ] || err "The Flatpak is built for x86_64 only"
     if ! command -v flatpak &>/dev/null; then
         local pm
@@ -474,7 +535,7 @@ install_flatpak() {
     flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
     local name="anirust-$VERSION-x86_64.flatpak" tmp
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"; trap - RETURN' RETURN
+    trap 'rm -rf "$tmp"' EXIT
     info "Downloading $name…"
     fetch "$(asset_url "$name")" "$tmp/$name" || err "Could not download $name"
     verify_asset "$tmp/$name"
@@ -486,24 +547,27 @@ install_flatpak() {
     chmod 755 "$PREFIX/anirust"
     link_into_bin "$PREFIX/anirust" anirust
     write_marker flatpak
-}
+)
 
-install_dmg() {
+install_dmg() (
     [ "$ARCH" = arm64 ] || err "The macOS build is for Apple silicon; on an Intel Mac, build from source (README)"
     local name="anirust-$VERSION-macos-arm64.dmg" tmp mount apps="$HOME/Applications"
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"; trap - RETURN' RETURN
+    mkdir -p "$apps"
+    tmp="$(mktemp -d "$apps/.anirust.XXXXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
     info "Downloading $name…"
     fetch "$(asset_url "$name")" "$tmp/$name" || err "Could not download $name"
     verify_asset "$tmp/$name"
     mount="$tmp/mount"
     mkdir -p "$mount" "$apps"
+    trap 'hdiutil detach "$mount" -quiet && rm -rf "$tmp"' EXIT
     hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$tmp/$name" >/dev/null
-    rm -rf "$apps/AniRust.app.new"
-    ditto "$mount/AniRust.app" "$apps/AniRust.app.new"
-    hdiutil detach "$mount" -quiet || true
-    rm -rf "$apps/AniRust.app"
-    mv "$apps/AniRust.app.new" "$apps/AniRust.app"
+    if ! ditto "$mount/AniRust.app" "$tmp/AniRust.app"; then
+        err "Could not copy AniRust.app"
+    fi
+    hdiutil detach "$mount" -quiet || err "Could not unmount $mount"
+    trap 'rm -rf "$tmp"' EXIT
+    replace_directory "$tmp/AniRust.app" "$apps/AniRust.app"
     # Downloaded by a browser it would be quarantined; by curl it is not, but
     # a copy from an earlier manual install may be.
     xattr -dr com.apple.quarantine "$apps/AniRust.app" 2>/dev/null || true
@@ -513,7 +577,7 @@ install_dmg() {
         ask "Frame generation needs VapourSynth. Install it with ${BOLD}brew install vapoursynth${NC}?"; then
         brew install vapoursynth || warn "VapourSynth did not install; frame generation stays off"
     fi
-}
+)
 
 suggest_path() {
     case ":$PATH:" in *":$BIN_DIR:"*) return 0 ;; esac
@@ -534,10 +598,14 @@ resolve_version() {
         info "Looking up the latest release…"
         VERSION="$(latest_version)" || err "Could not find the latest release"
     fi
+    [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || err "Invalid release version"
 }
 
 do_install() {
     local kind="$1"
+    if [ "$kind" != nix ]; then
+        command -v minisign &>/dev/null || err "Install minisign with your package manager and run the installer again"
+    fi
     ok "AniRust $VERSION, as $kind"
     case "$kind" in
         tarball) install_tarball ;;
@@ -577,6 +645,10 @@ do_update() {
 do_uninstall() {
     local kind
     kind="$(installed_package || true)"
+    case "$kind" in
+        tarball | appimage | flatpak | dmg) ;;
+        *) err "No recognised AniRust installation at $PREFIX" ;;
+    esac
     if [ "$kind" = flatpak ]; then
         flatpak uninstall --user -y "$APP_ID" || true
     fi
@@ -589,8 +661,14 @@ do_uninstall() {
             "$PREFIX"/*) rm -f "$BIN_DIR/$name" ;;
         esac
     done
-    rm -rf "$PREFIX"
-    if [ "$OS" = linux ] && grep -qs "$PREFIX" "$DATA_HOME/applications/$APP_ID.desktop"; then
+    case "$kind" in
+        tarball) rm -rf "$PREFIX/app" ;;
+        appimage) rm -f "$PREFIX/AniRust.AppImage" ;;
+        flatpak) rm -f "$PREFIX/anirust" ;;
+    esac
+    rm -f "$MARKER"
+    rmdir "$PREFIX" 2>/dev/null || true
+    if [ "$OS" = linux ] && grep -Fqs -- "$PREFIX/" "$DATA_HOME/applications/$APP_ID.desktop"; then
         rm -f "$DATA_HOME/applications/$APP_ID.desktop" "$DATA_HOME/icons/hicolor/scalable/apps/$APP_ID.svg"
     fi
     ok "AniRust removed"
@@ -612,6 +690,7 @@ main() {
     echo -e "${BOLD}AniRust${NC} — a desktop client for Anixart"
     echo
     detect_system
+    lock_installation
     case "$ACTION" in
         install)
             local kind

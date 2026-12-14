@@ -52,6 +52,7 @@ impl Client {
         let result: Result<SignInPayload> = self
             .send(
                 self.post("auth/signIn")
+                    .no_retry()
                     .form([("login", login), ("password", password)]),
             )
             .await;
@@ -60,7 +61,7 @@ impl Client {
             Ok(SignInPayload {
                 profile: Some(profile),
                 profile_token: Some(token),
-            }) => Ok((profile, token)),
+            }) if profile.id > 0 && !token.token.trim().is_empty() => Ok((profile, token)),
             // Success code but an incomplete payload — treat as a failure
             // rather than fabricating an empty session. Saying which half is
             // missing is what turns the next report of this into a fix.
@@ -146,6 +147,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("profile/list/add/{status}/{release_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -159,6 +161,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("profile/list/delete/{status}/{release_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -190,7 +193,11 @@ impl Client {
     pub async fn favorite_add(&self, release_id: i64) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.get(format!("favorite/add/{release_id}")).with_token())
+            .send(
+                self.get(format!("favorite/add/{release_id}"))
+                    .no_retry()
+                    .with_token(),
+            )
             .await?;
         Ok(())
     }
@@ -200,6 +207,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("favorite/delete/{release_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;

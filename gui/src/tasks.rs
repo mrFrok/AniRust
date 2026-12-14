@@ -85,6 +85,27 @@ where
     }
 }
 
+/// Bind both the worker and its UI callback to the initiating session.
+pub fn spawn_session<T, F>(
+    client: &anirust_api::Client,
+    work: impl FnOnce(anirust_api::Client) -> F,
+    then: impl FnOnce(T) + 'static,
+) where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let session = client.for_session();
+    spawn(work(session.clone()), session_callback(session, then));
+}
+
+fn session_callback<T>(session: anirust_api::Client, then: impl FnOnce(T)) -> impl FnOnce(T) {
+    move |value| {
+        if session.is_current() {
+            then(value);
+        }
+    }
+}
+
 /// Fetches an image and decodes it for Slint.
 ///
 /// Decoding happens on the worker thread: a poster is a megabyte of JPEG and
@@ -94,31 +115,45 @@ pub async fn fetch_image(
     http: reqwest::Client,
     url: String,
 ) -> Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
-    let result = fetch_image_inner(http, &url).await;
-    // Pictures are decoration and their failures are not shown; they are
-    // logged, so one that never appears can be traced.
-    if let Err(error) = &result {
-        tracing::debug!(%url, error = format!("{error:#}"), "picture not loaded");
-    }
-    result
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _permit = SLOTS.acquire().await?;
+    fetch_image_inner(http, &url).await
 }
 
 async fn fetch_image_inner(
     http: reqwest::Client,
     url: &str,
 ) -> Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
-    let url = url.to_owned();
-    let bytes = http
-        .get(&url)
+    const MAX_BYTES: usize = 12 * 1024 * 1024;
+    let mut response = http
+        .get(url)
         .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        anyhow::ensure!(
+            chunk.len() <= MAX_BYTES - bytes.len(),
+            "image exceeds download limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    decode_image(bytes)
+}
 
-    let decoded = image::load_from_memory(&bytes)
-        .with_context(|| format!("decoding the image at {url}"))?
-        .into_rgba8();
+fn decode_image(bytes: Vec<u8>) -> Result<slint::SharedPixelBuffer<slint::Rgba8Pixel>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().context("decoding image")?.into_rgba8();
 
     Ok(slint::SharedPixelBuffer::clone_from_slice(
         decoded.as_raw(),
@@ -152,4 +187,56 @@ pub fn fetch_into(
             Err(error) => tracing::debug!(%error, "image not loaded"),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_callback;
+    use anirust_api::Client;
+
+    #[test]
+    fn image_limits_apply_to_decoded_dimensions_even_for_tiny_downloads() {
+        use image::ImageEncoder;
+        for (width, height) in [(4096, 1), (4097, 1), (1, 4097)] {
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(
+                    &vec![0; (width * height * 4) as usize],
+                    width,
+                    height,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .unwrap();
+            assert!(png.len() < 32 * 1024);
+            assert_eq!(
+                super::decode_image(png).is_ok(),
+                width <= 4096 && height <= 4096
+            );
+        }
+    }
+
+    #[test]
+    fn late_password_change_cannot_restore_a_session_or_overwrite_the_store() {
+        let client = Client::builder().token("first").build().unwrap();
+        let store = std::cell::RefCell::new(None);
+        let rotate = |token: &str| {
+            client.set_token(Some(token.to_owned()));
+            store.replace(Some(token.to_owned()));
+        };
+        let after_logout = session_callback(client.for_session(), rotate);
+        let after_switch = session_callback(client.for_session(), rotate);
+        client.set_token(None);
+        after_logout("late");
+        assert!(client.token().is_none());
+        assert!(store.borrow().is_none());
+
+        client.set_token(Some("second".into()));
+        after_switch("late");
+        assert_eq!(client.token().as_deref(), Some("second"));
+        assert!(store.borrow().is_none());
+
+        session_callback(client.for_session(), rotate)("new");
+        assert_eq!(client.token().as_deref(), Some("new"));
+        assert_eq!(store.borrow().as_deref(), Some("new"));
+    }
 }

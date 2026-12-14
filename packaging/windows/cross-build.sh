@@ -22,14 +22,10 @@ mpv=${MPV_DIR:-$root/target/windows-mpv}
 
 if [ ! -f "$mpv/libmpv.dll.a" ]; then
     echo "fetching libmpv for Windows"
-    # With a token, if there is one: without, the API allows 60 requests an hour.
-    url=$(curl -fsSL ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} \
-        https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest |
-        grep -o '"browser_download_url": *"[^"]*/mpv-dev-x86_64-[0-9]\{8\}-git-[0-9a-f]*\.7z"' |
-        head -n 1 | sed 's/.*"\(https[^"]*\)"/\1/')
-    [ -n "$url" ] || { echo "no mpv-dev-x86_64 archive in the latest release" >&2; exit 1; }
+    . "$root/packaging/verified-fetch.sh"
+    url=https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z
     mkdir -p "$mpv"
-    curl -fL --retry 3 -o "$mpv/mpv-dev.7z" "$url"
+    fetch "$url" "$mpv/mpv-dev.7z"
     7z x "$mpv/mpv-dev.7z" "-o$mpv" -y >/dev/null
     rm "$mpv/mpv-dev.7z"
 fi
@@ -44,6 +40,7 @@ rm -rf "$stage"
 mkdir -p "$stage" "$root/dist"
 cp "target/$target/release/anirust.exe" "target/$target/release/anirust-cli.exe" \
     "$mpv/libmpv-2.dll" README.md README.ru.md LICENSE "$stage/"
+sh packaging/notices.sh "$stage/licenses"
 
 # Frame generation: the RIFE plugin and models, and VapourSynth with its
 # Python, beside the program; shinchiro's libmpv has the filter.

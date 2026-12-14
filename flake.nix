@@ -23,6 +23,8 @@
             buildInputs = with pkgs; [ aws-lc mpv-unwrapped fontconfig libxkbcommon ];
 
             postInstall = ''
+              sh packaging/notices.sh "$out/share/licenses/anirust"
+              install -Dm644 LICENSE "$out/share/licenses/anirust/LICENSE"
               install -Dm644 packaging/linux/io.github.mrfrok.AniRust.desktop \
                 "$out/share/applications/io.github.mrfrok.AniRust.desktop"
               install -Dm644 packaging/icons/anirust.svg \

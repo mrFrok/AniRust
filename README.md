@@ -219,16 +219,28 @@ upscaler. The original file is kept.
 
 ### Linux and macOS
 
-Run this command in a terminal with `curl` and `bash`.
+Install `minisign` with your package manager, then run this command in a terminal
+with `curl` and `bash`. The installer requires a valid release signature for every
+downloaded package.
 
 ```sh
-curl -fsSL https://github.com/mrFrok/AniRust/releases/latest/download/install.sh | bash
+(
+  set -e
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  base=https://github.com/mrFrok/AniRust/releases/latest/download
+  curl -fsSL "$base/install.sh" -o "$dir/install.sh"
+  curl -fsSL "$base/install.sh.minisig" -o "$dir/install.sh.minisig"
+  minisign -Vm "$dir/install.sh" -P RWTsVgZgS0HPjqK3vDoEBG+K19n1nsoOVdObXpaP1T3KMXa0yG/lm9d5
+  sed -n '3p' "$dir/install.sh.minisig" | grep -Ex 'trusted comment: AniRust [0-9]+\.[0-9]+\.[0-9]+: install\.sh'
+  bash "$dir/install.sh"
+)
 ```
 
 The script picks the package for your system and verifies the download. On Linux,
 it adds AniRust to your applications menu. On Apple silicon Macs running macOS 15
 or later, it installs `AniRust.app` in `~/Applications`. Run the same script with
-`bash -s -- --update` or `bash -s -- --uninstall` to update or remove it.
+`--update` or `--uninstall` after `bash "$dir/install.sh"` to update or remove it.
 
 ### Windows
 
@@ -511,12 +523,14 @@ RIFE plugin (VapourSynth-RIFE-ncnn-Vulkan) and the RIFE models are MIT,
 fetched from upstream at build time and shipped with their licences. vs-mlrt is
 GPL-3.0; its plugins are built from its sources with our port to VapourSynth's
 API 4, and ship with its licence, as do the networks: RIFE (MIT) and
-Real-ESRGAN (BSD-3-Clause). The AnimeJaNai networks are CC BY-NC-SA 4.0 and are
-not shipped: the player fetches them from their author's release when asked.
+Real-ESRGAN (BSD-3-Clause). The optional [AnimeJaNai networks](https://github.com/the-database/mpv-AnimeJaNai/releases/tag/3.12.6)
+by the-database are licensed under [CC BY-NC-SA 4.0](https://github.com/the-database/mpv-AnimeJaNai/blob/3.12.6/LICENSE).
+The player downloads them on request. [TorrServer](https://github.com/YouROK/TorrServer/tree/MatriX.152)
+is also downloaded separately ([GPLv3](https://github.com/YouROK/TorrServer/blob/MatriX.152/LICENSE)).
 The vendors' runtimes are not shipped: TensorRT-RTX
 is NVIDIA's, under NVIDIA's licence, and is fetched from NVIDIA by the person
 using the program when they ask; OpenVINO (Apache 2.0) likewise from Intel;
 ROCm comes from the distribution. The Material 3 component set in
-`gui/material-1.19.0/` is MIT, vendored from `ui-libraries/material` of
-slint-ui/slint at the tag matching the `slint` dependency — it has no crates.io package, and a UI that changes shape when
-someone else tags a release is not a UI anyone can review. It is used unchanged.
+`gui/material-1.19.0/` is MIT, vendored from [Slint v1.19.0](https://github.com/slint-ui/slint/tree/v1.19.0/ui-libraries/material/src)
+with local changes for reduced motion, mouse dragging and keyboard focus.
+The [Inter 4.1](https://github.com/rsms/inter/releases/tag/v4.1) fonts use the SIL Open Font License 1.1.

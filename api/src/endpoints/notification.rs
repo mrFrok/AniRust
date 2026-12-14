@@ -67,7 +67,7 @@ impl Client {
     pub async fn notifications_read(&self) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.get("notification/read").with_token())
+            .send(self.get("notification/read").no_retry().with_token())
             .await?;
         Ok(())
     }
@@ -78,7 +78,7 @@ impl Client {
     pub async fn notifications_delete_all(&self) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.get("notification/delete/all").with_token())
+            .send(self.get("notification/delete/all").no_retry().with_token())
             .await?;
         Ok(())
     }
@@ -90,7 +90,7 @@ impl Client {
         self.require_token()?;
         let base = kind.path();
         let _: Ack = self
-            .send(self.get(format!("{base}/{id}")).with_token())
+            .send(self.get(format!("{base}/{id}")).no_retry().with_token())
             .await?;
         Ok(())
     }
@@ -113,7 +113,9 @@ impl Client {
     /// `GET profile/preference/notification/{switch}/edit`
     pub async fn notification_switch(&self, switch: NotificationSwitch) -> Result<()> {
         self.require_token()?;
-        let _: Ack = self.send(self.get(switch.path()).with_token()).await?;
+        let _: Ack = self
+            .send(self.get(switch.path()).no_retry().with_token())
+            .await?;
         Ok(())
     }
 
@@ -165,6 +167,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post("profile/preference/notification/release/type/edit")
+                    .no_retry()
                     .with_token()
                     .json(json!({
                         "release_id": release_id,
@@ -186,6 +189,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post("profile/preference/notification/status/edit")
+                    .no_retry()
                     .with_token()
                     .json(json!({ "profile_status_notification_preferences": statuses })),
             )
@@ -201,6 +205,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post("profile/preference/notification/type/edit")
+                    .no_retry()
                     .with_token()
                     .json(json!({ "profile_type_notification_preferences": dubber_ids })),
             )

@@ -21,7 +21,8 @@
 //! * `RenderingSetup` — load GL, build the surface, create mpv's renderer;
 //! * `BeforeRendering` — if mpv has a new frame, draw it into our framebuffer
 //!   and hand the texture to the UI;
-//! * `RenderingTeardown` — drop everything while the context is still alive.
+//! * `RenderingTeardown` — let go of the last image, then drop everything,
+//!   while the context is still alive.
 //!
 //! mpv's "new frame" callback fires on an mpv thread and may only wake the UI
 //! thread; it must never touch GL or call back into mpv.
@@ -80,6 +81,17 @@ impl Surface {
         // SAFETY: called from the rendering notifier, so the GL context this
         // `glow::Context` was loaded from is current on this thread.
         unsafe {
+            // What was bound before is what the caller gets back on every way
+            // out of here, failures included. Slint draws straight after this,
+            // and an early return must not leave the driver pointing at a name
+            // that path just deleted.
+            let previous_texture =
+                NonZeroU32::new(gl.get_parameter_i32(glow::TEXTURE_BINDING_2D) as u32)
+                    .map(glow::NativeTexture);
+            let previous_framebuffer =
+                NonZeroU32::new(gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) as u32)
+                    .map(glow::NativeFramebuffer);
+
             let texture = gl
                 .create_texture()
                 .map_err(|e| anyhow!("creating the video texture: {e}"))?;
@@ -125,9 +137,18 @@ impl Surface {
                 glow::CLAMP_TO_EDGE as i32,
             );
 
-            let framebuffer = gl
-                .create_framebuffer()
-                .map_err(|e| anyhow!("creating the video framebuffer: {e}"))?;
+            // From here on the texture exists, so every failure below has to
+            // delete it: nothing else owns it yet, and leaving it would leak
+            // it until the context went away — repeatedly, if an incomplete
+            // framebuffer keeps recurring after every resize.
+            let framebuffer = match gl.create_framebuffer() {
+                Ok(framebuffer) => framebuffer,
+                Err(e) => {
+                    gl.bind_texture(glow::TEXTURE_2D, previous_texture);
+                    gl.delete_texture(texture);
+                    return Err(anyhow!("creating the video framebuffer: {e}"));
+                }
+            };
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
@@ -139,15 +160,19 @@ impl Surface {
 
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
             if status != glow::FRAMEBUFFER_COMPLETE {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, previous_framebuffer);
+                gl.bind_texture(glow::TEXTURE_2D, previous_texture);
+                gl.delete_framebuffer(framebuffer);
+                gl.delete_texture(texture);
                 return Err(anyhow!(
                     "video framebuffer is incomplete (status {status:#x})"
                 ));
             }
 
-            // Leave the driver where we found it: Slint draws into the default
-            // framebuffer right after this.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.bind_texture(glow::TEXTURE_2D, None);
+            // Leave the driver exactly where we found it: Slint draws into
+            // whatever framebuffer it had bound right after this.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, previous_framebuffer);
+            gl.bind_texture(glow::TEXTURE_2D, previous_texture);
 
             Ok(Self {
                 gl,
@@ -177,8 +202,12 @@ impl Surface {
 
         // SAFETY: the texture was created by the GL context that is current
         // during the rendering notifier, which is the context Slint renders
-        // with, and it outlives the image because `Surface` is dropped only in
-        // `RenderingTeardown`.
+        // with. The name stays valid for as long as an image may name it: a
+        // set is only deleted in `RenderingTeardown` — after the property has
+        // been emptied through the callback `attach` takes for it — or, when
+        // a resize replaced it, one whole frame after the interface was
+        // handed an image from the set that replaced it. See `draw` and
+        // `attach`.
         let builder = unsafe {
             slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
                 id,
@@ -265,6 +294,13 @@ struct Live {
     gl: Rc<glow::Context>,
     renderer: Renderer<'static>,
     surfaces: Option<Surfaces>,
+    /// The set a resize replaced, kept until the frame after the one that
+    /// replaced it. The interface holds an image naming one of its textures
+    /// until `on_frame` hands over the new one, and that hand-over happens
+    /// after `draw` returns — so deleting the outgoing set there would leave
+    /// the visible image pointing at deleted names. Dropped at the start of
+    /// the next draw, when nothing can still name it.
+    retired: Option<Surfaces>,
     /// Counts frames that actually reached the UI, so the texture path can be
     /// confirmed from a log rather than by squinting at a window.
     frames_drawn: u64,
@@ -335,8 +371,13 @@ impl VideoBridge {
         let player: &'static Player = Box::leak(Box::new(player));
         // From here on the interface reads the player's snapshot and queues
         // its changes, so mpv standing still — loading the neural filters,
-        // say — never stands the window still with it.
-        player.start_background(STATUS_EVERY);
+        // say — never stands the window still with it. A failure is real: the
+        // interface would go on reading mpv directly and freeze with it, so it
+        // is reported rather than logged and ignored. The player is pinned
+        // already, so this also keeps a retry from leaking a second one.
+        if let Err(error) = player.start_background(STATUS_EVERY) {
+            anyhow::bail!("starting the player's background threads: {error}");
+        }
 
         Ok(Self {
             player,
@@ -359,10 +400,10 @@ impl VideoBridge {
         if self.live.borrow().is_some() {
             // Queued: with the neural filters on, mpv tears the old file's
             // VapourSynth script down first, which can take seconds.
-            let url = source.url.clone();
+            let host = source_host(&source.url);
             self.player.later("open the stream", move |player| {
                 player.open(&source)?;
-                tracing::info!(%url, "playback started");
+                tracing::info!(%host, "playback started");
                 Ok(())
             });
         } else {
@@ -420,11 +461,24 @@ impl VideoBridge {
     /// `on_frame` receives the borrowed texture whenever a new frame was
     /// drawn; the caller assigns it to whatever property the UI binds to.
     ///
+    /// `on_teardown` is called while the context that produced those textures
+    /// is still current and before they are deleted, so the caller can hand
+    /// that property an empty image. Slint borrows the texture name rather
+    /// than copying the pixels, and the builder's contract is that the name is
+    /// valid in the context current during this notifier — so an image left
+    /// over from a context that was torn down would name a deleted texture,
+    /// or whatever unrelated object the next context gave that number.
+    ///
     /// Frames are rendered at the window's size rather than the source's. That
     /// matters for upscaling: rendering at the source resolution would run
     /// Anime4K's chain and then squeeze the result back down to where it
     /// started, so the work would never reach the screen.
-    pub fn attach<C>(&self, component: &C, on_frame: impl Fn(&C, Image) + 'static) -> Result<()>
+    pub fn attach<C>(
+        &self,
+        component: &C,
+        on_frame: impl Fn(&C, Image) + 'static,
+        on_teardown: impl Fn(&C) + 'static,
+    ) -> Result<()>
     where
         C: ComponentHandle + 'static,
     {
@@ -462,14 +516,23 @@ impl VideoBridge {
                                         }
                                     });
                                 });
+                                // Slint tears a renderer down before it sets one
+                                // up again: the femtovg backend notifies
+                                // `RenderingTeardown` from
+                                // `clear_graphics_context` as soon as a frame
+                                // has been rendered, which is already the case
+                                // by the time any surface exists. So this
+                                // replaces `None`, and no GL name belonging to
+                                // an older context is ever deleted in this one.
                                 *live.borrow_mut() = Some(new_live);
 
                                 // Now that mpv has somewhere to render, it can
                                 // be told what to play.
                                 if let Some(source) = pending.borrow_mut().take() {
+                                    let host = source_host(&source.url);
                                     player.later("open the stream", move |player| {
                                         player.open(&source)?;
-                                        tracing::info!(url = %source.url, "playback started");
+                                        tracing::info!(%host, "playback started");
                                         Ok(())
                                     });
                                 }
@@ -558,8 +621,18 @@ impl VideoBridge {
 
                     // Dropping here, rather than letting it happen whenever,
                     // guarantees the GL objects are deleted while their
-                    // context is still current.
-                    RenderingState::RenderingTeardown => *live.borrow_mut() = None,
+                    // context is still current — and only once nothing can
+                    // name them any more. Slint borrows the texture instead
+                    // of copying the pixels, so the image has to go first;
+                    // an image surviving this point would name a texture the
+                    // drop below deletes, or whatever the next context gives
+                    // that number.
+                    RenderingState::RenderingTeardown => {
+                        if let Some(component) = weak.upgrade() {
+                            on_teardown(&component);
+                        }
+                        *live.borrow_mut() = None;
+                    }
 
                     _ => {}
                 }
@@ -622,6 +695,19 @@ fn native_display<C: slint::ComponentHandle>(component: &C) -> NativeDisplay {
     found
 }
 
+/// A source's host, and nothing else, for logs.
+///
+/// A media URL's path carries an episode identifier, and its query often an
+/// expiring access parameter. A log that travels to support with a bug report
+/// has no business containing either, so only the host — enough to tell a
+/// failing CDN from a failing extractor — is written.
+fn source_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown host".to_owned())
+}
+
 fn setup(
     player: &'static Player,
     graphics_api: &GraphicsAPI<'_>,
@@ -640,18 +726,33 @@ fn setup(
 
     // mpv resolves GL entry points through the same loader. The pointer is
     // stored in the render context, so it must not borrow anything local.
-    let renderer = player
-        .renderer(
-            GlLoader::open()?,
-            |loader, name| loader.resolve(name),
-            display,
-        )
-        .context("creating mpv's render context")?;
+    //
+    // SAFETY: this runs from `RenderingSetup`, where Slint has its GL context
+    // current on this thread, and the renderer only ever lives inside the
+    // `Live` this same notifier drops in `RenderingTeardown` — before Slint
+    // destroys the context those GL objects belong to. `GlLoader` keeps its
+    // library loaded for exactly that lifetime, and resolves through the
+    // platform's own proc-address function (EGL/GLX/WGL), so the addresses mpv
+    // receives are entry points of this context rather than of another one.
+    // The display comes from Slint's own window handle: it is the process's
+    // Wayland or Xlib connection, which outlives the window and therefore the
+    // renderer, and `NativeDisplay::None` is used when there is no such
+    // handle at all.
+    let renderer = unsafe {
+        player
+            .renderer(
+                GlLoader::open()?,
+                |loader, name| loader.resolve(name),
+                display,
+            )
+            .context("creating mpv's render context")?
+    };
 
     Ok(Live {
         gl,
         renderer,
         surfaces: None,
+        retired: None,
         frames_drawn: 0,
         draw_calls: 0,
         presented: false,
@@ -697,6 +798,11 @@ fn draw(
     surface_size: (u32, u32),
     rendered: &Cell<(u32, u32)>,
 ) -> Result<Option<Image>> {
+    // A set the previous resize retired has been off screen since the frame
+    // that replaced it: the image naming its textures was overwritten by
+    // `on_frame` in that same notifier pass. So it can go now, and only now.
+    live.retired = None;
+
     live.draw_calls += 1;
 
     // Size is checked first on purpose: `needs_redraw` consumes mpv's frame
@@ -709,21 +815,24 @@ fn draw(
     };
     let (width, height) = target_size(source, surface_size);
     rendered.set((width, height));
-    let size = Some((width, height));
 
-    // Everything that can fail happens before the frame flag is touched.
-    // `needs_redraw` *consumes* it, and mpv will not offer the same frame
-    // twice — so an early return after asking loses that frame for good,
-    // which presents as a stall rather than as the error it really is.
     let had_surfaces = live.surfaces.is_some();
     let resized = live
         .surfaces
         .as_ref()
         .is_none_or(|s| !s.matches(width, height));
-    if resized {
+
+    // A set for a new size is built before `needs_redraw`, which consumes
+    // mpv's frame flag: a failure here must not cost the frame it would have
+    // drawn. It stays a local until a frame is actually in it, so a failure
+    // after this point leaves the interface holding a picture that still
+    // exists.
+    let mut fresh = if resized {
         tracing::debug!(width, height, "(re)creating the video surfaces");
-        live.surfaces = Some(Surfaces::new(&live.gl, width, height)?);
-    }
+        Some(Surfaces::new(&live.gl, width, height)?)
+    } else {
+        None
+    };
 
     let needed = live.renderer.needs_redraw();
 
@@ -739,14 +848,38 @@ fn draw(
     // level: in a release build this is noise, and the interface already
     // shows whether the picture is moving.
     if live.draw_calls % 60 == 1 {
-        tracing::debug!(draw_calls = live.draw_calls, redraw, ?size, "draw tick");
+        tracing::debug!(
+            draw_calls = live.draw_calls,
+            redraw,
+            width,
+            height,
+            "draw tick"
+        );
     }
 
     if !redraw {
+        // Nothing to draw. A set built for a size that had none can still be
+        // taken over immediately: there is no older image to invalidate,
+        // because there was no older set.
+        if let Some(fresh) = fresh {
+            debug_assert!(!had_surfaces);
+            live.surfaces = Some(fresh);
+        }
         return Ok(None);
     }
 
-    let surfaces = live.surfaces.as_ref().expect("created above");
+    // The frame goes into the replacement when there is one; the current set
+    // is not touched until that frame has actually been drawn, so an error
+    // below leaves the interface showing the picture it already has.
+    let (surfaces, replaced) = match fresh.as_mut() {
+        Some(fresh) => (fresh, true),
+        None => (
+            live.surfaces
+                .as_mut()
+                .expect("a set exists when nothing is replaced"),
+            false,
+        ),
+    };
     let surface = surfaces.target();
 
     // mpv documents that it restores OpenGL state to defaults *except* for the
@@ -773,11 +906,21 @@ fn draw(
     saved.restore(&live.gl);
     result?;
 
-    let image = surface.as_image();
+    let image = surface.as_image().context("missing GL texture name")?;
     // The surface just drawn is now the one on screen; the next frame goes to
     // the next in rotation.
-    live.surfaces.as_mut().expect("created above").advance();
-    Ok(image)
+    surfaces.advance();
+
+    if replaced {
+        // Publish only now: the image above is the first thing that names the
+        // new set, and it reaches the interface after this function returns.
+        // The outgoing set is retired rather than dropped — see the top of
+        // this function for why it gets one more frame.
+        let fresh = fresh.expect("a replacement was being rendered into");
+        live.retired = live.surfaces.replace(fresh);
+    }
+
+    Ok(Some(image))
 }
 
 /// The OpenGL state mpv is documented not to restore, plus the framebuffer

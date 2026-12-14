@@ -42,6 +42,7 @@ for bin in anirust anirust-cli; do
 done
 "$stage/anirust-cli" --version
 cp packaging/icons/anirust.svg README.md README.ru.md LICENSE "$stage/"
+sh packaging/notices.sh "$stage/licenses"
 
 tar -C "$stage/.." -czf "dist/$name.tar.gz" "$name"
 (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

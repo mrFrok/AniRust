@@ -24,7 +24,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.source_ref || github.sha }}
       # Tags from before the musl package still build their original assets.
@@ -37,13 +37,19 @@ jobs:
           FROM alpine:3.24
           RUN apk add --no-cache build-base cmake linux-headers mpv-dev libxkbcommon-dev fontconfig-dev curl ca-certificates
           ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
-          RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
+          RUN set -eu; arch=$(uname -m); case "$arch" in \
+                x86_64) digest=e6599a1c7be58a2d8eaca66a80e0dc006d87bbcf780a58b7343d6e14c1605cb2 ;; \
+                aarch64) digest=a97c8f56d7462908695348dd8c71ea6740c138ce303715793a690503a94fc9a9 ;; \
+                *) exit 1 ;; esac; \
+              curl -fsS "https://static.rust-lang.org/rustup/archive/1.28.2/$arch-unknown-linux-musl/rustup-init" -o rustup-init; \
+              echo "$digest  rustup-init" | sha256sum -c -; chmod +x rustup-init; \
+              ./rustup-init -y --profile minimal --default-toolchain 1.100.1 --no-modify-path; rm rustup-init
           ENV PATH=/usr/local/cargo/bin:$PATH
           DOCKERFILE
           packages=$(docker run --rm anirust-musl apk info -v | LC_ALL=C sort | sha256sum)
           echo "packages=${packages%% *}" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/musl-cache/cargo" "$RUNNER_TEMP/musl-cache/target"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: steps.alpine.outputs.packages != ''
         with:
           path: |
@@ -62,7 +68,7 @@ jobs:
             --env CARGO_TARGET_DIR=/build/target \
             --env CARGO_TERM_COLOR \
             anirust-musl sh packaging/linux/build-native-tarball.sh musl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.alpine.outputs.packages != ''
         with:
           name: musl-${{ matrix.arch }}

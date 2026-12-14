@@ -286,11 +286,18 @@ async fn fetch_from(
         .open(parent.join(format!("{name}.lock")))
         .map_err(|error| error.to_string())?;
     lock.try_lock().map_err(|error| error.to_string())?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let backup = parent.join(format!("{name}.previous"));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if !target.try_exists().map_err(|e| e.to_string())? && backup.is_dir() {
+        std::fs::rename(&backup, &target).map_err(|e| e.to_string())?;
+    }
     if !replace && backend.is_runtime(&target) && backend.runtime_supported(&target) {
         return Ok(target);
     }
 
-    let archive = parent.join(if url.ends_with(".zip") {
+    let work = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let archive = work.path().join(if url.ends_with(".zip") {
         format!("{name}.zip")
     } else if url.ends_with(".tar.zst") {
         format!("{name}.tar.zst")
@@ -298,44 +305,55 @@ async fn fetch_from(
         format!("{name}.tar.gz")
     });
 
-    let downloaded = download_archive(&http, url, &archive, &mut report).await;
-    if let Err(error) = downloaded {
-        let _ = tokio::fs::remove_file(&archive).await;
-        return Err(error);
-    }
+    download_archive(&http, url, &archive, &mut report).await?;
 
     report(Progress::Unpacking);
-    let staging = parent.join(format!("{name}.partial"));
-    let unpacked = {
-        let archive = archive.clone();
-        let staging = staging.clone();
-        let keep = backend.kept_parts();
-        tokio::task::spawn_blocking(move || unpack(&archive, &staging, keep))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|result| result)
-    };
-    let _ = tokio::fs::remove_file(&archive).await;
-    if let Err(error) = unpacked {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err(error);
-    }
+    // Dropping the async task does not stop a blocking worker. The worker
+    // owns the staging directory until the last archive write completes.
+    let work = tokio::task::spawn_blocking(move || {
+        unpack(
+            &archive,
+            &work.path().join("unpacked"),
+            backend.kept_parts(),
+        )?;
+        Ok::<_, String>(work)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let staging = work.path().join("unpacked");
 
     if !backend.is_runtime(&staging) {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
         return Err("the archive did not hold the runtime as expected".to_owned());
     }
     tokio::fs::write(staging.join(".anirust-version"), version)
         .await
         .map_err(|e| e.to_string())?;
-    if tokio::fs::metadata(&target).await.is_ok() {
-        tokio::fs::remove_dir_all(&target)
-            .await
-            .map_err(|e| e.to_string())?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if target.try_exists().map_err(|e| e.to_string())? {
+        crate::update::exchange(&staging, &target)?;
+    } else {
+        std::fs::rename(&staging, &target).map_err(|e| e.to_string())?;
     }
-    tokio::fs::rename(&staging, &target)
-        .await
-        .map_err(|e| e.to_string())?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if backup.exists() {
+            tokio::fs::remove_dir_all(&backup)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        // Keep the swap synchronous: cancellation must not strand the old runtime.
+        if target.try_exists().map_err(|e| e.to_string())? {
+            std::fs::rename(&target, &backup).map_err(|e| e.to_string())?;
+        }
+        if let Err(error) = std::fs::rename(&staging, &target) {
+            if backup.exists() {
+                std::fs::rename(&backup, &target)
+                    .map_err(|rollback| format!("{error}; rollback: {rollback}"))?;
+            }
+            return Err(error.to_string());
+        }
+        let _ = tokio::fs::remove_dir_all(&backup).await;
+    }
     tracing::info!(?backend, version, dir = %target.display(), "runtime installed");
     // Engines built by an older TensorRT-RTX are not promised to load under
     // a newer one. Clearing the cache makes the first frame rebuild instead.
@@ -358,6 +376,9 @@ async fn download_archive(
     archive: &Path,
     report: &mut impl FnMut(Progress),
 ) -> Result<(), String> {
+    use sha2::Digest;
+    let expected = archive_digest(url).ok_or("runtime archive has no pinned checksum")?;
+    let mut hash = sha2::Sha256::new();
     // NVIDIA's link answers with a redirect to its download host; reqwest
     // follows it. No short timeout on the whole: it is a large file.
     let response = http
@@ -375,102 +396,100 @@ async fn download_archive(
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
+        if done + chunk.len() as u64 > 2 * 1024 * 1024 * 1024 {
+            return Err("runtime archive exceeds the download limit".into());
+        }
+        hash.update(&chunk);
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
             .await
             .map_err(|e| e.to_string())?;
         done += chunk.len() as u64;
         report(Progress::Fetching { done, total });
     }
+    if digest_hex(&hash.finalize()) != expected {
+        return Err("runtime archive checksum mismatch".into());
+    }
     tokio::io::AsyncWriteExt::flush(&mut file)
         .await
         .map_err(|e| e.to_string())
+}
+
+fn digest_hex(digest: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(hex, "{byte:02x}").expect("writing to a String");
+    }
+    hex
+}
+
+fn archive_digest(url: &str) -> Option<&'static str> {
+    let name = url.rsplit('/').next()?;
+    include_str!("../../packaging/sources.sha256")
+        .lines()
+        .find_map(|line| {
+            let (digest, file) = line.split_once("  ")?;
+            (file == name && digest.len() == 64).then_some(digest)
+        })
 }
 
 /// Fetches the light upscaling network from its author's release, takes it
 /// out of the archive, checks it against its digest and puts it where the
 /// player looks for it. Answers with its path.
 ///
-/// The archive holds every size of the network; only the one playback runs
-/// is kept. The download is about 60 MB, once.
+/// Only the playback and offline models are kept. Neither is published until
+/// both have been checked, including the hashes of the extracted bytes.
 pub async fn fetch_light_upscale(http: reqwest::Client) -> Result<PathBuf, String> {
     use anirust_player::frames::light_upscale;
-    use sha2::Digest;
 
     let target = light_upscale::path().ok_or("there is no data folder to put it in")?;
-    let archive = http
-        .get(light_upscale::ARCHIVE)
-        .timeout(std::time::Duration::from_secs(600))
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let (network, balanced) =
-        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Vec<u8>), String> {
-            let mut network = None;
-            let mut balanced = None;
-            sevenz_rust2::decompress_with_extract_fn(
-                std::io::Cursor::new(archive),
-                std::env::temp_dir(),
-                |entry, reader, _path| {
-                    let playback = entry.name() == light_upscale::MEMBER;
-                    let offline = entry.name() == light_upscale::BALANCED_MEMBER;
-                    if playback || offline {
-                        let mut bytes = Vec::new();
-                        reader
-                            .read_to_end(&mut bytes)
-                            .map_err(sevenz_rust2::Error::from)?;
-                        if playback {
-                            network = Some(bytes);
-                        } else {
-                            balanced = Some(bytes);
-                        }
-                        // Nothing after the second one is needed.
-                        return Ok(network.is_none() || balanced.is_none());
-                    }
-                    // The archive is solid: the streams before the ones
-                    // wanted have to be read through to reach them.
-                    std::io::copy(reader, &mut std::io::sink())
-                        .map_err(sevenz_rust2::Error::from)?;
-                    Ok(true)
-                },
-            )
-            .map_err(|error| error.to_string())?;
-            match (network, balanced) {
-                (Some(network), Some(balanced)) => Ok((network, balanced)),
-                _ => Err("the networks are not in the archive".to_owned()),
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-
-    let balanced_target =
-        light_upscale::balanced_path().ok_or("there is no data folder to put it in")?;
     let parent = target.parent().ok_or("the data folder has no parent")?;
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|e| e.to_string())?;
-    for (target, bytes, expected, what) in [
-        (&target, &network, light_upscale::SHA256, "playback"),
-        (
-            &balanced_target,
-            &balanced,
-            light_upscale::BALANCED_SHA256,
-            "offline",
-        ),
-    ] {
-        let digest = sha2::Sha256::digest(bytes);
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        if hex != expected {
-            return Err(format!("the {what} network is not the one expected"));
+    let work = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let path = work.path().join("networks.7z");
+    download_archive(&http, light_upscale::ARCHIVE, &path, &mut |_| {}).await?;
+    let archive = std::fs::File::open(path).map_err(|e| e.to_string())?;
+
+    let work = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let mut extracted = 0;
+        let mut budget = 1024 * 1024 * 1024u64;
+        sevenz_rust2::decompress_with_extract_fn(archive, work.path(), |entry, reader, _path| {
+            budget = budget
+                .checked_sub(entry.size())
+                .ok_or_else(|| std::io::Error::other("network archive expands beyond limit"))?;
+            let (name, expected) = match entry.name() {
+                light_upscale::MEMBER => ("playback", light_upscale::SHA256),
+                light_upscale::BALANCED_MEMBER => ("offline", light_upscale::BALANCED_SHA256),
+                _ => {
+                    // Earlier streams in a solid archive must be drained.
+                    let size =
+                        std::io::copy(&mut reader.take(entry.size() + 1), &mut std::io::sink())?;
+                    if size != entry.size() {
+                        return Err(std::io::Error::other("unexpected archive entry size").into());
+                    }
+                    return Ok(true);
+                }
+            };
+            let file = std::fs::File::create_new(work.path().join(name))?;
+            copy_model(reader, file, expected, entry.size().min(128 * 1024 * 1024))?;
+            extracted += 1;
+            Ok(extracted < 2)
+        })
+        .map_err(|error| error.to_string())?;
+        if extracted != 2 {
+            return Err("the networks are not in the archive".to_owned());
         }
-        let partial = target.with_extension(format!("{}.onnx.partial", std::process::id()));
-        tokio::fs::write(&partial, bytes)
-            .await
-            .map_err(|e| e.to_string())?;
+        Ok(work)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let balanced_target =
+        light_upscale::balanced_path().ok_or("there is no data folder to put it in")?;
+    for (target, what) in [(&target, "playback"), (&balanced_target, "offline")] {
+        let partial = work.path().join(what);
         tokio::fs::rename(&partial, target)
             .await
             .map_err(|e| e.to_string())?;
@@ -479,18 +498,42 @@ pub async fn fetch_light_upscale(http: reqwest::Client) -> Result<PathBuf, Strin
     Ok(target)
 }
 
+fn copy_model(
+    mut source: impl Read,
+    mut out: impl std::io::Write,
+    expected: &str,
+    mut remaining: u64,
+) -> std::io::Result<()> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    let mut buf = [0; 32 * 1024];
+    loop {
+        let n = source.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| std::io::Error::other("network exceeds size limit"))?;
+        hash.update(&buf[..n]);
+        out.write_all(&buf[..n])?;
+    }
+    if digest_hex(&hash.finalize()) != expected {
+        return Err(std::io::Error::other("unexpected network checksum"));
+    }
+    out.flush()
+}
+
 /// Unpacks `archive` into `into`, without the archive's own top folder, and
 /// only the top folders named in `keep`.
 fn unpack(archive: &Path, into: &Path, keep: &[&str]) -> Result<(), String> {
     let kept = |relative: &Path| keep.iter().any(|part| relative.starts_with(part));
-    if into.exists() {
-        std::fs::remove_dir_all(into).map_err(|e| e.to_string())?;
-    }
-    std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
+    std::fs::create_dir(into).map_err(|e| e.to_string())?;
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
 
     if archive.extension().is_some_and(|ext| ext == "zip") {
         let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let mut budget = 4 * 1024 * 1024 * 1024u64;
         for index in 0..zip.len() {
             let mut entry = zip.by_index(index).map_err(|e| e.to_string())?;
             // `enclosed_name` refuses paths that would climb out of `into`.
@@ -511,9 +554,15 @@ fn unpack(archive: &Path, into: &Path, keep: &[&str]) -> Result<(), String> {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut bytes = Vec::with_capacity(usize::try_from(entry.size()).unwrap_or(0));
-            entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            std::fs::write(&out, bytes).map_err(|e| e.to_string())?;
+            if entry.size() > budget {
+                return Err("runtime exceeds size limit".into());
+            }
+            let mut file = std::fs::File::create_new(&out).map_err(|e| e.to_string())?;
+            let written = std::io::copy(&mut entry.by_ref().take(budget + 1), &mut file)
+                .map_err(|e| e.to_string())?;
+            budget = budget
+                .checked_sub(written)
+                .ok_or("runtime exceeds size limit")?;
         }
     } else {
         let reader: Box<dyn Read> = if archive.extension().is_some_and(|ext| ext == "zst") {
@@ -521,25 +570,67 @@ fn unpack(archive: &Path, into: &Path, keep: &[&str]) -> Result<(), String> {
         } else {
             Box::new(flate2::read::GzDecoder::new(file))
         };
-        let mut tar = tar::Archive::new(reader);
-        tar.set_preserve_permissions(true);
-        for entry in tar.entries().map_err(|e| e.to_string())? {
-            let mut entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path().map_err(|e| e.to_string())?.into_owned();
-            let Some(relative) = without_top(&path) else {
-                continue;
-            };
-            // Only what the runtime needs; the samples and the Python wheels
-            // in the archives are left behind.
-            if !kept(&relative) {
-                continue;
-            }
-            let out = into.join(&relative);
-            if let Some(parent) = out.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            entry.unpack(&out).map_err(|e| e.to_string())?;
+        unpack_tar(reader, into, kept)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn unpack_tar(
+    reader: impl Read,
+    into: &Path,
+    kept: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
+    let mut tar = tar::Archive::new(reader);
+    let mut budget = 4 * 1024 * 1024 * 1024u64;
+    let mut links = Vec::new();
+    for entry in tar.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+        let Some(relative) = without_top(&path) else {
+            continue;
+        };
+        // Only what the runtime needs; the samples and the Python wheels
+        // in the archives are left behind.
+        if !kept(&relative) {
+            continue;
         }
+        let out = into.join(&relative);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(|e| e.to_string())?
+                .ok_or("empty link")?
+                .into_owned();
+            if target.components().any(|c| {
+                !matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            }) {
+                return Err("archive link leaves its directory".into());
+            }
+            links.push((out, target));
+        } else if kind.is_file() || kind.is_dir() {
+            budget = budget
+                .checked_sub(entry.size())
+                .ok_or("archive exceeds size limit")?;
+            entry.unpack(&out).map_err(|e| e.to_string())?;
+        } else {
+            return Err("unsupported archive entry type".into());
+        }
+    }
+    // Links may alias versioned libraries. Create them only after all writes.
+    #[cfg(unix)]
+    for (out, target) in links {
+        std::os::unix::fs::symlink(target, out).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    if !links.is_empty() {
+        return Err("archive links are unsupported".into());
     }
     Ok(())
 }
@@ -549,7 +640,9 @@ fn unpack(archive: &Path, into: &Path, keep: &[&str]) -> Result<(), String> {
 /// so nothing can be written outside the folder it is unpacked into.
 pub(crate) fn without_top(path: &Path) -> Option<PathBuf> {
     let mut components = path.components();
-    components.next()?;
+    if !matches!(components.next()?, std::path::Component::Normal(_)) {
+        return None;
+    }
     let rest: PathBuf = components.collect();
     let plain = rest
         .components()
@@ -562,6 +655,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_installation_checks_actual_bytes_and_digest() {
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let mut bytes = Vec::new();
+        copy_model(&b"abc"[..], &mut bytes, expected, 3).unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(copy_model(&b"abd"[..], std::io::sink(), expected, 3).is_err());
+        assert!(copy_model(&b"abc"[..], std::io::sink(), expected, 2).is_err());
+    }
+
+    #[test]
+    fn runtime_downloads_are_pinned_to_exact_archive_names() {
+        for backend in [Backend::TensorRt, Backend::OpenVino] {
+            if let Some((_, url)) = backend.runtime_download() {
+                assert!(
+                    archive_digest(url)
+                        .unwrap()
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit())
+                );
+                assert!(archive_digest(&format!("{url}.other")).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_refuses_links_outside_the_stage() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_link_name("../outside").unwrap();
+        tar.append_data(&mut header, "top/alias", std::io::empty())
+            .unwrap();
+        let bytes = tar.into_inner().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(unpack_tar(bytes.as_slice(), dir.path(), |_| true).is_err());
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
     fn vendor_versions_are_compared_numerically_with_optional_zero_segments() {
         assert!(version_parts("1.10.0.15") > version_parts("1.9.9.99"));
         assert_eq!(version_parts("10.2.0"), version_parts("10.2"));
@@ -571,6 +705,7 @@ mod tests {
     /// The runtime the downloader installs and the SDK the plugin is built
     /// against have to be the same build: the plugin warns about any other
     /// version and is not promised to work with it.
+    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
     #[test]
     fn the_runtime_pin_matches_the_plugin_build() {
         let script = include_str!("../../packaging/mlrt/build-vstrt.sh");
@@ -597,12 +732,42 @@ mod tests {
         assert_eq!(without_top(Path::new("top/../../etc/passwd")), None);
     }
 
+    #[test]
+    fn windows_zip_only_installs_the_selected_runtime_files() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("windows.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        for path in [
+            "vendor/bin/tensorrt_rtx.exe",
+            "vendor/lib/runtime.dll",
+            "vendor/samples/readme",
+        ] {
+            writer
+                .start_file(path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(path.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let into = dir.path().join("out");
+        unpack(&archive, &into, Backend::TensorRt.kept_parts()).unwrap();
+        assert_eq!(
+            std::fs::read(into.join("lib/runtime.dll")).unwrap(),
+            b"vendor/lib/runtime.dll"
+        );
+        assert!(into.join("bin/tensorrt_rtx.exe").is_file());
+        #[cfg(windows)]
+        assert!(Backend::TensorRt.is_runtime(&into));
+        assert!(!into.join("samples").exists());
+        assert!(unpack(&archive, &into, Backend::TensorRt.kept_parts()).is_err());
+        assert!(into.join("lib/runtime.dll").is_file());
+    }
+
     /// TensorRT-RTX 1.5 and newer are zstd-compressed tarballs.
     #[test]
     fn a_zstd_tarball_unpacks_too() {
-        let dir = std::env::temp_dir().join(format!("anirust-trt-zst-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let archive = dir.join("t.tar.zst");
         {
             let file = std::fs::File::create(&archive).expect("archive");
@@ -629,17 +794,17 @@ mod tests {
         let into = dir.join("out");
         unpack(&archive, &into, Backend::TensorRt.kept_parts()).expect("unpacked");
         assert!(into.join("lib/libtensorrt_rtx.so.1").is_file());
+        assert!(into.join("bin/tensorrt_rtx").is_file());
+        #[cfg(not(windows))]
         assert!(Backend::TensorRt.is_runtime(&into));
         assert!(!into.join("samples").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A small tar.gz shaped like NVIDIA's unpacks into lib/ and bin/ only.
     #[test]
     fn a_tarball_unpacks_its_runtime_and_nothing_else() {
-        let dir = std::env::temp_dir().join(format!("anirust-trt-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let archive = dir.join("t.tar.gz");
         {
             let file = std::fs::File::create(&archive).expect("archive");
@@ -663,8 +828,9 @@ mod tests {
         let into = dir.join("out");
         unpack(&archive, &into, Backend::TensorRt.kept_parts()).expect("unpacked");
         assert!(into.join("lib/libtensorrt_rtx.so.1").is_file());
+        assert!(into.join("bin/tensorrt_rtx").is_file());
+        #[cfg(not(windows))]
         assert!(Backend::TensorRt.is_runtime(&into));
         assert!(!into.join("samples").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

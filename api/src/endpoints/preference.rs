@@ -103,19 +103,17 @@ pub struct LoginChangeInfo {
 /// hash an emailed confirmation is tied to, logins suggested instead, or a
 /// new session token after a password change.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
 pub struct SettingStep {
-    #[serde(deserialize_with = "crate::serde_ext::nullable")]
     pub code: i32,
-    #[serde(deserialize_with = "crate::serde_ext::nullable")]
+    #[serde(default, deserialize_with = "crate::serde_ext::nullable")]
     pub hash: String,
-    #[serde(deserialize_with = "crate::serde_ext::nullable")]
+    #[serde(default, deserialize_with = "crate::serde_ext::nullable")]
     pub timestamp_expires: i64,
-    #[serde(deserialize_with = "crate::serde_ext::nullable")]
+    #[serde(default, deserialize_with = "crate::serde_ext::nullable")]
     pub suggested_logins: Vec<String>,
     /// After a password change, the session to carry on with: the old one
     /// is ended by it.
-    #[serde(deserialize_with = "crate::serde_ext::nullable")]
+    #[serde(default, deserialize_with = "crate::serde_ext::nullable")]
     pub token: String,
 }
 
@@ -164,6 +162,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post("profile/preference/avatar/edit")
+                    .no_retry()
                     .with_token()
                     .upload(Upload {
                         part: "image",
@@ -183,7 +182,11 @@ impl Client {
     pub async fn avatar_delete(&self) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.get("profile/preference/avatar/delete").with_token())
+            .send(
+                self.get("profile/preference/avatar/delete")
+                    .no_retry()
+                    .with_token(),
+            )
             .await?;
         Ok(())
     }
@@ -252,6 +255,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get("profile/preference/privacy/incognito/edit")
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -282,6 +286,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post("profile/preference/episode-widget/edit")
+                    .no_retry()
                     .query("hidden", hidden)
                     .with_token(),
             )
@@ -306,6 +311,7 @@ impl Client {
         self.require_token()?;
         self.send_any_code(
             self.post("profile/preference/login/change")
+                .no_retry()
                 .query("login", login)
                 .with_token(),
         )
@@ -321,6 +327,7 @@ impl Client {
         self.require_token()?;
         self.send_any_code(
             self.post("profile/preference/password/change")
+                .no_retry()
                 .with_token()
                 .form([("current", current), ("new", new)]),
         )
@@ -340,6 +347,7 @@ impl Client {
         self.require_token()?;
         self.send_any_code(
             self.post("profile/preference/email/change")
+                .no_retry()
                 .with_token()
                 .form([
                     ("current_email", current_email),
@@ -363,6 +371,7 @@ impl Client {
         self.require_token()?;
         self.send_any_code(
             self.post("profile/preference/email/resend")
+                .no_retry()
                 .with_token()
                 .form([
                     ("new_email", new_email),
@@ -386,6 +395,7 @@ impl Client {
         self.require_token()?;
         self.send_any_code(
             self.get("profile/preference/email/verify")
+                .no_retry()
                 .query("new_email", new_email)
                 .query("code", code)
                 .query("hash", hash)
@@ -403,7 +413,12 @@ impl Client {
         self.require_token()?;
         let path = format!("profile/preference/{}/bind", to.segment());
         let _: Ack = self
-            .send(self.post(path).with_token().form([(to.field(), token)]))
+            .send(
+                self.post(path)
+                    .no_retry()
+                    .with_token()
+                    .form([(to.field(), token)]),
+            )
             .await?;
         Ok(())
     }
@@ -412,13 +427,15 @@ impl Client {
     pub async fn unbind(&self, from: Binding) -> Result<()> {
         self.require_token()?;
         let path = format!("profile/preference/{}/unbind", from.segment());
-        let _: Ack = self.send(self.post(path).with_token()).await?;
+        let _: Ack = self.send(self.post(path).no_retry().with_token()).await?;
         Ok(())
     }
 
     async fn preference_json(&self, path: &'static str, body: serde_json::Value) -> Result<()> {
         self.require_token()?;
-        let _: Ack = self.send(self.post(path).with_token().json(body)).await?;
+        let _: Ack = self
+            .send(self.post(path).no_retry().with_token().json(body))
+            .await?;
         Ok(())
     }
 }

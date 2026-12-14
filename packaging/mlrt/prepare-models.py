@@ -23,8 +23,8 @@ Needs Python with `onnx` and `onnxconverter-common`, and `7z`.
     packaging/mlrt/prepare-models.py target/mlrt
 """
 
+import hashlib
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,14 +44,28 @@ MODELS = [
 
 LICENSES = {
     "LICENSE-vs-mlrt": f"https://raw.githubusercontent.com/AmusementClub/vs-mlrt/{VS_MLRT_COMMIT}/LICENSE",
-    "LICENSE-RIFE": "https://raw.githubusercontent.com/hzwer/Practical-RIFE/main/LICENSE",
-    "LICENSE-Real-ESRGAN": "https://raw.githubusercontent.com/xinntao/Real-ESRGAN/master/LICENSE",
+    "LICENSE-RIFE": "https://raw.githubusercontent.com/hzwer/Practical-RIFE/bbfd2ea90910789a860ea3e2b32a240cd577b75e/LICENSE",
+    "LICENSE-Real-ESRGAN": "https://raw.githubusercontent.com/xinntao/Real-ESRGAN/a4abfb2979a7bbff3f69f58f58ae324608821e27/LICENSE",
 }
 
 
 def fetch(url: str, path: pathlib.Path) -> None:
-    with urllib.request.urlopen(url) as response, open(path, "wb") as out:
-        shutil.copyfileobj(response, out)
+    manifest = pathlib.Path(__file__).resolve().parents[1] / "sources.sha256"
+    expected = [digest for digest, name in
+                (line.split() for line in manifest.read_text().splitlines())
+                if name == path.name]
+    if len(expected) != 1:
+        raise SystemExit(f"Missing or ambiguous checksum: {path.name}")
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        partial = pathlib.Path(tmp) / path.name
+        digest = hashlib.sha256()
+        with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as out:
+            for block in iter(lambda: response.read(1024 * 1024), b""):
+                digest.update(block)
+                out.write(block)
+        if digest.hexdigest() != expected[0]:
+            raise SystemExit(f"Checksum mismatch: {path.name}")
+        partial.replace(path)
 
 
 def patch_vsmlrt(path: pathlib.Path) -> None:

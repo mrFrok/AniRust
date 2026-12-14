@@ -103,6 +103,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("episode/watch/{release_id}/{source_id}/{position}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -122,6 +123,7 @@ impl Client {
                 self.post(format!(
                     "episode/unwatch/{release_id}/{source_id}/{position}"
                 ))
+                .no_retry()
                 .with_token(),
             )
             .await?;
@@ -137,6 +139,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("history/add/{release_id}/{source_id}/{position}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -149,6 +152,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("history/delete/{release_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -164,6 +168,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("episode/watch/{release_id}/{source_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -178,6 +183,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("episode/unwatch/{release_id}/{source_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -238,6 +244,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("type/pin/{release_id}/{dubber_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -250,6 +257,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("type/unpin/{release_id}/{dubber_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -265,6 +273,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("type/widget/hide/{dubber_id}"))
+                    .no_retry()
                     .query("permanent", permanent)
                     .with_token(),
             )
@@ -278,6 +287,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("type/widget/unhide/{dubber_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;

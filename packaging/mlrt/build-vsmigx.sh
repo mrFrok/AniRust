@@ -21,7 +21,7 @@ set -eu
 
 vs_mlrt=${VS_MLRT_COMMIT:-44033da39922b7abebd9b680cd0cd42a9b6ca6de}
 vs_version=${VS_VERSION:-R72}
-mirror=${ARCH_MIRROR:-https://geo.mirror.pkgbuild.com}
+mirror=${ARCH_MIRROR:-https://archive.archlinux.org/packages}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 work=${WORK_DIR:-$root/target/mlrt-build}
 out=${OUT_DIR:-$root/target/mlrt}
@@ -29,10 +29,10 @@ cxx=${CXX:-c++}
 
 mkdir -p "$work" "$out"
 cd "$work"
+# A relative WORK_DIR would otherwise be taken again below, inside itself.
+work=$(pwd)
 
-fetch() { # url file
-    curl -fsSL --retry 3 -o "$2" "$1"
-}
+. "$root/packaging/verified-fetch.sh"
 
 if [ ! -d vs-mlrt ]; then
     fetch "https://github.com/AmusementClub/vs-mlrt/archive/$vs_mlrt.tar.gz" vs-mlrt.tar.gz
@@ -53,14 +53,10 @@ rocm=${ROCM_PATH:-/opt/rocm}
 if [ ! -f "$rocm/include/migraphx/migraphx.h" ]; then
     rocm="$work/rocm/opt/rocm"
     if [ ! -f "$rocm/include/migraphx/migraphx.h" ]; then
-        mkdir -p "$work/rocm/db"
-        fetch "$mirror/extra/os/x86_64/extra.db" "$work/rocm/extra.db"
-        tar xzf "$work/rocm/extra.db" -C "$work/rocm/db"
-        for package in migraphx hip-runtime-amd rocm-core hsa-rocr; do
-            desc=$(ls -d "$work/rocm/db/$package"-[0-9]*/desc 2>/dev/null | head -n 1)
-            [ -n "$desc" ] || { echo "$package is not in Arch's extra repository" >&2; exit 1; }
-            file=$(sed -n '/%FILENAME%/{n;p}' "$desc")
-            fetch "$mirror/extra/os/x86_64/$file" "$work/rocm/$file"
+        mkdir -p "$work/rocm"
+        for package in migraphx-10.2-3 hip-runtime-amd-10.2-1 rocm-core-10.2-1 hsa-rocr-10.2-1; do
+            file="$package-x86_64.pkg.tar.zst"
+            fetch "$mirror/$(printf %.1s "$package")/$file" "$work/rocm/$file"
             tar --zstd -xf "$work/rocm/$file" -C "$work/rocm"
         done
     fi

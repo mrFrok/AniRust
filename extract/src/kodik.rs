@@ -138,7 +138,7 @@ impl Extractor for KodikExtractor {
         .await?;
 
         let params = parse_embed_params(&page, &parsed)?;
-        tracing::debug!(id = %params.id, media_type = %params.media_type, "kodik params parsed");
+        tracing::debug!(media_type = %params.media_type, "kodik params parsed");
 
         let ftor_url = parsed.join(FTOR_PATH)?;
         let response: FtorResponse = crate::http::send_with_retry(
@@ -231,7 +231,7 @@ impl KodikExtractor {
             .header(reqwest::header::REFERER, origin)
             .send()
             .await;
-        tracing::debug!(url, status = ?response.as_ref().map(reqwest::Response::status), "kodik rendition probe");
+        tracing::debug!(status = ?response.as_ref().ok().map(reqwest::Response::status), "kodik rendition probe");
         response.is_ok_and(|response| {
             let status = response.status();
             status.is_success() || status.is_redirection()

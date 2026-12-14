@@ -58,9 +58,9 @@ pub fn open(cx: &Context<'_>) {
 fn reload(window: &MainWindow, client: &Client) {
     window.set_settings_loading(true);
     let weak = window.as_weak();
-    let api = client.clone();
-    tasks::spawn(
-        async move { (api.preferences().await, api.login_change_info().await) },
+    tasks::spawn_session(
+        client,
+        |api| async move { (api.preferences().await, api.login_change_info().await) },
         move |(preferences, login)| {
             let Some(window) = weak.upgrade() else { return };
             window.set_settings_loading(false);
@@ -106,15 +106,16 @@ fn settings_for(p: &Preferences) -> AccountSettings {
 }
 
 /// Runs one change, says how it went, and hands a success on.
-fn change<T: Send + 'static>(
+fn change<T: Send + 'static, F: Future<Output = anirust_api::Result<T>> + Send + 'static>(
     window: &MainWindow,
-    work: impl Future<Output = anirust_api::Result<T>> + Send + 'static,
+    client: &Client,
+    work: impl FnOnce(Client) -> F,
     done: impl FnOnce(&MainWindow, T) + 'static,
 ) {
     window.set_settings_busy(true);
     window.set_settings_message("".into());
     let weak = window.as_weak();
-    tasks::spawn(work, move |result| {
+    tasks::spawn_session(client, work, move |result| {
         let Some(window) = weak.upgrade() else { return };
         window.set_settings_busy(false);
         match result {
@@ -133,6 +134,7 @@ fn change<T: Send + 'static>(
 
 /// Asks for a picture with the platform's own chooser, and uploads it.
 pub fn change_avatar(cx: &Context<'_>) {
+    let owner = cx.client.for_session();
     let weak = cx.window.as_weak();
     let session = Rc::clone(cx.session);
     let people = Rc::clone(cx.people);
@@ -156,6 +158,9 @@ pub fn change_avatar(cx: &Context<'_>) {
         };
         let name = file.file_name();
         let bytes = file.read().await;
+        if !owner.is_current() {
+            return;
+        }
         let Some(window) = weak.upgrade() else { return };
         let Some(mime) = mime_of(&name) else {
             window.set_settings_message("avatar-unreadable".into());
@@ -165,10 +170,10 @@ pub fn change_avatar(cx: &Context<'_>) {
             window.set_settings_message("avatar-unreadable".into());
             return;
         }
-        let api = (*client).clone();
         change(
             &window,
-            async move { api.avatar_edit(&name, mime, bytes).await },
+            &owner,
+            |api| async move { api.avatar_edit(&name, mime, bytes).await },
             move |window, ()| {
                 window.set_settings_message("avatar-saved".into());
                 session::refresh_profile(window, &session, &people, &client, http);
@@ -193,7 +198,6 @@ pub(crate) fn mime_of(name: &str) -> Option<&'static str> {
 }
 
 pub fn delete_avatar(cx: &Context<'_>) {
-    let api = (**cx.client).clone();
     let (session, people, client) = (
         Rc::clone(cx.session),
         Rc::clone(cx.people),
@@ -202,7 +206,8 @@ pub fn delete_avatar(cx: &Context<'_>) {
     let http = cx.http.clone();
     change(
         cx.window,
-        async move { api.avatar_delete().await },
+        cx.client,
+        |api| async move { api.avatar_delete().await },
         move |window, ()| {
             window.set_settings_message("saved".into());
             window.set_avatar_loaded(false);
@@ -212,12 +217,12 @@ pub fn delete_avatar(cx: &Context<'_>) {
 }
 
 pub fn save_status(cx: &Context<'_>, status: String) {
-    let api = (**cx.client).clone();
     let wanted = status.trim().to_owned();
     let sent = wanted.clone();
     change(
         cx.window,
-        async move { api.status_edit(&sent).await },
+        cx.client,
+        |api| async move { api.status_edit(&sent).await },
         move |window, ()| {
             window.set_settings_message("saved".into());
             let mut settings = window.get_account_settings();
@@ -251,9 +256,9 @@ pub fn set_privacy(cx: &Context<'_>, what: i32, value: i32) {
     put_privacy(cx.window, what, value);
 
     let weak = cx.window.as_weak();
-    let api = (**cx.client).clone();
-    tasks::spawn(
-        async move { api.privacy_edit(what, value).await },
+    tasks::spawn_session(
+        cx.client,
+        |api| async move { api.privacy_edit(what, value).await },
         move |result| {
             let Some(window) = weak.upgrade() else { return };
             if let Err(error) = result {
@@ -295,15 +300,18 @@ pub fn toggle_incognito(cx: &Context<'_>) {
     put(cx.window, now);
 
     let weak = cx.window.as_weak();
-    let api = (**cx.client).clone();
-    tasks::spawn(async move { api.incognito_switch().await }, move |result| {
-        let Some(window) = weak.upgrade() else { return };
-        if let Err(error) = result {
-            tracing::warn!(%error, "incognito was not switched");
-            put(&window, !now);
-            window.set_settings_message("failed".into());
-        }
-    });
+    tasks::spawn_session(
+        cx.client,
+        |api| async move { api.incognito_switch().await },
+        move |result| {
+            let Some(window) = weak.upgrade() else { return };
+            if let Err(error) = result {
+                tracing::warn!(%error, "incognito was not switched");
+                put(&window, !now);
+                window.set_settings_message("failed".into());
+            }
+        },
+    );
 }
 
 pub fn save_socials(cx: &Context<'_>, pages: [String; 5]) {
@@ -315,11 +323,11 @@ pub fn save_socials(cx: &Context<'_>, pages: [String; 5]) {
         tt_page: tt,
         discord_page: discord,
     };
-    let api = (**cx.client).clone();
     let client = Rc::clone(cx.client);
     change(
         cx.window,
-        async move { api.socials_edit(&socials).await },
+        cx.client,
+        |api| async move { api.socials_edit(&socials).await },
         move |window, ()| {
             window.set_settings_message("saved".into());
             reload(window, &client);
@@ -336,7 +344,6 @@ pub fn change_login(cx: &Context<'_>, login: String) {
     if login.is_empty() {
         return;
     }
-    let api = (**cx.client).clone();
     let (session, people, client) = (
         Rc::clone(cx.session),
         Rc::clone(cx.people),
@@ -346,7 +353,8 @@ pub fn change_login(cx: &Context<'_>, login: String) {
     let wanted = login.clone();
     change(
         cx.window,
-        async move { api.login_change(&wanted).await },
+        cx.client,
+        |api| async move { api.login_change(&wanted).await },
         move |window, step: SettingStep| {
             window.set_settings_login_suggestions(slint::ModelRc::new(VecModel::from(
                 step.suggested_logins
@@ -375,20 +383,20 @@ pub fn change_login(cx: &Context<'_>, login: String) {
 /// Changes the password. The service ends the session with it and hands
 /// over a new one, which replaces the stored token.
 pub fn change_password(cx: &Context<'_>, current: String, new: String) {
-    let api = (**cx.client).clone();
     let (session, client) = (Rc::clone(cx.session), Rc::clone(cx.client));
     change(
         cx.window,
-        async move { api.password_change(&current, &new).await },
+        cx.client,
+        |api| async move { api.password_change(&current, &new).await },
         move |window, step: SettingStep| {
             let message = match step.code {
-                0 => "password-saved",
+                0 if !step.token.trim().is_empty() => "password-saved",
                 2 => "password-bad",
                 3 => "password-wrong",
                 _ => "failed",
             };
             window.set_settings_message(message.into());
-            if step.code == 0 && !step.token.is_empty() {
+            if step.code == 0 && !step.token.trim().is_empty() {
                 client.set_token(Some(step.token.clone()));
                 session::remember(session.borrow().id, &step.token);
             }
@@ -421,11 +429,11 @@ fn send_email_code(cx: &Context<'_>, again: bool) {
             e.hash.clone(),
         )
     };
-    let api = (**cx.client).clone();
     let email = Rc::clone(cx.email);
     change(
         cx.window,
-        async move {
+        cx.client,
+        |api| async move {
             if again {
                 api.email_change_resend(&current, &password, &new, &hash)
                     .await
@@ -462,11 +470,11 @@ pub fn verify_email(cx: &Context<'_>, code: String) {
         (e.new.clone(), e.hash.clone())
     };
     let code = code.trim().to_owned();
-    let api = (**cx.client).clone();
     let (email, client) = (Rc::clone(cx.email), Rc::clone(cx.client));
     change(
         cx.window,
-        async move { api.email_change_verify(&new, &code, &hash).await },
+        cx.client,
+        |api| async move { api.email_change_verify(&new, &code, &hash).await },
         move |window, step: SettingStep| {
             if step.code != 0 {
                 window.set_settings_message("wrong-code".into());

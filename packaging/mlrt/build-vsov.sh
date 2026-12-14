@@ -39,9 +39,7 @@ mkdir -p "$work" "$out"
 cd "$work"
 work=$(pwd)
 
-fetch() { # url file
-    curl -fsSL --retry 3 -o "$2" "$1"
-}
+. "$root/packaging/verified-fetch.sh"
 
 # A path as the native tools take it: cmake on Windows does not read
 # Git Bash's /d/a/... paths.

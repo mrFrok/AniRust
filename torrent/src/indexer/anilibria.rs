@@ -124,7 +124,7 @@ impl AniLibria {
             .await?;
 
         match response.status() {
-            status if status.is_success() => Ok(response.json().await?),
+            status if status.is_success() => super::json(response).await,
             reqwest::StatusCode::NOT_FOUND => Ok(Value::Array(Vec::new())),
             reqwest::StatusCode::TOO_MANY_REQUESTS => Err(Error::Blocked {
                 tracker: "AniLibria",

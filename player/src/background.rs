@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use libmpv2::events::Event;
 
-use crate::{PlaybackState, Player, Result, TrackKind};
+use crate::{Error, PlaybackState, Player, Result, TrackKind};
 
 /// A change waiting for mpv.
 pub(crate) type Job = Box<dyn FnOnce(&Player) + Send>;
@@ -68,48 +68,61 @@ impl Player {
     ///
     /// Takes `&'static self` because the threads live as long as the process:
     /// a UI's player does too.
-    pub fn start_background(&'static self, every: Duration) {
-        let (send, receive) = mpsc::channel::<Job>();
-        if self.background.set(Background { jobs: send }).is_err() {
-            return;
+    ///
+    /// Both threads are confirmed running before the snapshot lock is
+    /// published, and a failure to start either is returned to the caller.
+    /// Publishing first — the obvious order — is wrong: a failed spawn would
+    /// leave a lock that suppresses the next attempt, so `status()` would
+    /// answer from a snapshot nothing ever refreshes. The first thread dies
+    /// with the channel when this returns early, so nothing is left running.
+    pub fn start_background(&'static self, every: Duration) -> Result<()> {
+        // Only one starter at a time, so the early return below cannot race
+        // with a second call and leave two status threads on one player.
+        let _starting = self
+            .background_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.background.get().is_some() {
+            return Ok(());
         }
-        *self.lock_status() = self.read_status();
 
-        let spawned = std::thread::Builder::new()
+        let (send, receive) = mpsc::channel::<Job>();
+        *self.lock_status() = self.read_status();
+        std::thread::Builder::new()
             .name("anirust-mpv".into())
             .spawn(move || {
                 for job in receive {
                     job(self);
                 }
             })
-            .and_then(|_| {
-                std::thread::Builder::new()
-                    .name("anirust-mpv-status".into())
-                    .spawn(move || {
-                        let mut load_failures = 0_u64;
-                        let mut file_loads = 0_u64;
-                        loop {
-                            while let Some(event) = self.mpv.wait_event(0.0) {
-                                match event {
-                                    Ok(Event::FileLoaded) => {
-                                        file_loads = file_loads.wrapping_add(1)
-                                    }
-                                    // libmpv2 returns a failed end-file event as Err.
-                                    Err(_) => load_failures = load_failures.wrapping_add(1),
-                                    _ => {}
-                                }
-                            }
-                            let mut status = self.read_status();
-                            status.load_failures = load_failures;
-                            status.file_loads = file_loads;
-                            *self.lock_status() = status;
-                            std::thread::sleep(every);
+            .map_err(Error::Thread)?;
+
+        std::thread::Builder::new()
+            .name("anirust-mpv-status".into())
+            .spawn(move || {
+                let mut load_failures = 0_u64;
+                let mut file_loads = 0_u64;
+                loop {
+                    while let Some(event) = self.mpv.wait_event(0.0) {
+                        match event {
+                            Ok(Event::FileLoaded) => file_loads = file_loads.wrapping_add(1),
+                            // libmpv2 returns a failed end-file event as Err.
+                            Err(_) => load_failures = load_failures.wrapping_add(1),
+                            _ => {}
                         }
-                    })
-            });
-        if let Err(error) = spawned {
-            tracing::error!(%error, "the player's threads did not start");
-        }
+                    }
+                    let mut status = self.read_status();
+                    status.load_failures = load_failures;
+                    status.file_loads = file_loads;
+                    *self.lock_status() = status;
+                    std::thread::sleep(every);
+                }
+            })
+            .map_err(Error::Thread)?;
+
+        // The start mutex keeps a second starter out, so this cannot fail.
+        let _ = self.background.set(Background { jobs: send });
+        Ok(())
     }
 
     /// The player's state: from the snapshot once the background runs, read
@@ -205,7 +218,9 @@ mod tests {
         let player: &'static Player = Box::leak(Box::new(
             Player::new(&PlayerConfig::headless()).expect("libmpv starts"),
         ));
-        player.start_background(Duration::from_millis(20));
+        player
+            .start_background(Duration::from_millis(20))
+            .expect("the player's threads start");
         player.later("speed", |player| player.set_speed(2.0));
         player.later("speed", |player| player.set_speed(0.5));
         let (done, wait) = mpsc::channel();
@@ -223,7 +238,9 @@ mod tests {
         let player: &'static Player = Box::leak(Box::new(
             Player::new(&PlayerConfig::headless()).expect("libmpv starts"),
         ));
-        player.start_background(Duration::from_millis(20));
+        player
+            .start_background(Duration::from_millis(20))
+            .expect("the player's threads start");
         let missing = std::env::current_exe().unwrap().join("missing.mp4");
         player.later("open missing file", move |player| {
             player.open(&crate::MediaSource::new(missing.to_string_lossy()))
@@ -242,7 +259,9 @@ mod tests {
             Player::new(&PlayerConfig::headless()).expect("libmpv starts"),
         ));
         player.mpv().set_property("ao", "null").unwrap();
-        player.start_background(Duration::from_millis(20));
+        player
+            .start_background(Duration::from_millis(20))
+            .expect("the player's threads start");
         let url = "av://lavfi:testsrc2=size=128x72:rate=5[out0];sine[out1]";
         let mut source = crate::MediaSource::new(url);
         source.manual_tracks = true;

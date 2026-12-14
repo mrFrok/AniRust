@@ -190,7 +190,7 @@ impl Client {
     ///
     /// `POST auth/signUp`
     pub async fn sign_up(&self, login: &str, email: &str, password: &str) -> Result<AuthStep> {
-        self.auth_step(
+        self.auth_write(
             "auth/signUp",
             vec![
                 ("login", login.to_owned()),
@@ -213,7 +213,7 @@ impl Client {
         hash: &str,
         code: &str,
     ) -> Result<AuthStep> {
-        self.auth_step(
+        self.auth_write(
             "auth/verify",
             vec![
                 ("login", login.to_owned()),
@@ -236,7 +236,7 @@ impl Client {
         password: &str,
         hash: &str,
     ) -> Result<AuthStep> {
-        self.auth_step(
+        self.auth_write(
             "auth/resend",
             vec![
                 ("login", login.to_owned()),
@@ -253,7 +253,7 @@ impl Client {
     ///
     /// `POST auth/restore`
     pub async fn restore(&self, data: &str) -> Result<AuthStep> {
-        self.auth_step("auth/restore", vec![("data", data.to_owned())])
+        self.auth_write("auth/restore", vec![("data", data.to_owned())])
             .await
     }
 
@@ -261,7 +261,7 @@ impl Client {
     ///
     /// `POST auth/restore/resend`
     pub async fn restore_resend(&self, data: &str, password: &str, hash: &str) -> Result<AuthStep> {
-        self.auth_step(
+        self.auth_write(
             "auth/restore/resend",
             vec![
                 ("data", data.to_owned()),
@@ -283,7 +283,7 @@ impl Client {
         hash: &str,
         code: &str,
     ) -> Result<AuthStep> {
-        self.auth_step(
+        self.auth_write(
             "auth/restore/verify",
             vec![
                 ("data", data.to_owned()),
@@ -299,7 +299,7 @@ impl Client {
     ///
     /// `POST auth/{google,vk,telegram,yandex}`
     pub async fn sign_in_with(&self, provider: Provider, token: &str) -> Result<AuthStep> {
-        self.auth_step(provider.path(), vec![(provider.field(), token.to_owned())])
+        self.auth_write(provider.path(), vec![(provider.field(), token.to_owned())])
             .await
     }
 
@@ -313,7 +313,7 @@ impl Client {
         login: &str,
         email: &str,
     ) -> Result<AuthStep> {
-        self.auth_step(
+        self.auth_write(
             provider.path(),
             vec![
                 ("login", login.to_owned()),
@@ -329,8 +329,12 @@ impl Client {
     ///
     /// `POST auth/qr/create`
     pub async fn qr_sign_in_create(&self, device: &str) -> Result<QrSignIn> {
-        self.send_any_code(self.post("auth/qr/create").form([("device", device)]))
-            .await
+        self.send_any_code(
+            self.post("auth/qr/create")
+                .no_retry()
+                .form([("device", device)]),
+        )
+        .await
     }
 
     /// Asks where a QR sign-in stands; once confirmed the answer carries the
@@ -352,7 +356,8 @@ impl Client {
     /// `POST auth/firebase`
     pub async fn firebase(&self) -> Result<serde_json::Value> {
         self.require_token()?;
-        self.send(self.post("auth/firebase").with_token()).await
+        self.send(self.post("auth/firebase").no_retry().with_token())
+            .await
     }
 
     /// Every step answers success or a code of its own, which is handed back
@@ -364,5 +369,17 @@ impl Client {
         fields: Vec<(&'static str, String)>,
     ) -> Result<AuthStep> {
         self.send_any_code(self.post(path).form(fields)).await
+    }
+
+    /// A step that changes something: registering, sending a code, finishing
+    /// one, setting a password. A lost answer may still have taken effect, so
+    /// it is not sent again.
+    async fn auth_write(
+        &self,
+        path: &'static str,
+        fields: Vec<(&'static str, String)>,
+    ) -> Result<AuthStep> {
+        self.send_any_code(self.post(path).no_retry().form(fields))
+            .await
     }
 }

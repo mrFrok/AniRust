@@ -80,6 +80,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("article/vote/{article_id}/{vote}"))
+                    .no_retry()
                     .header("User-Agent", crate::client::ANIXART_APP_USER_AGENT)
                     .with_token(),
             )
@@ -131,7 +132,11 @@ impl Client {
     pub async fn article_mute(&self, article_id: i64) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.get(format!("article/mute/{article_id}")).with_token())
+            .send(
+                self.get(format!("article/mute/{article_id}"))
+                    .no_retry()
+                    .with_token(),
+            )
             .await?;
         Ok(())
     }
@@ -142,6 +147,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("article/unmute/{article_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -156,6 +162,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("article/edit/pinned/{article_id}"))
+                    .no_retry()
                     .query("is_pinned", pinned)
                     .with_token(),
             )
@@ -180,11 +187,16 @@ impl Client {
     ) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.post("article/event").with_token().json(json!({
-                "articles": articles,
-                "type": kind.name(),
-                "entry_point": from.name(),
-            })))
+            .send(
+                self.post("article/event")
+                    .no_retry()
+                    .with_token()
+                    .json(json!({
+                        "articles": articles,
+                        "type": kind.name(),
+                        "entry_point": from.name(),
+                    })),
+            )
             .await?;
         Ok(())
     }
@@ -206,6 +218,7 @@ impl Client {
         let response: ArticlePayloadResponse = self
             .send(
                 self.post(format!("article/create/{channel_id}"))
+                    .no_retry()
                     .with_token()
                     .json(json!({
                         "payload": stringify(payload),
@@ -230,6 +243,7 @@ impl Client {
         let response: ArticlePayloadResponse = self
             .send(
                 self.post(format!("article/edit/{article_id}"))
+                    .no_retry()
                     .with_token()
                     .json(json!({
                         "payload": stringify(payload),
@@ -249,6 +263,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("article/delete/{article_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -284,6 +299,7 @@ impl Client {
         let response: ArticlePayloadResponse = self
             .send(
                 self.post(format!("article/suggestion/create/{channel_id}"))
+                    .no_retry()
                     .with_token()
                     .json(json!({ "payload": stringify(payload) })),
             )
@@ -301,6 +317,7 @@ impl Client {
         let response: ArticlePayloadResponse = self
             .send(
                 self.post(format!("article/suggestion/edit/{article_id}"))
+                    .no_retry()
                     .with_token()
                     .json(json!({ "payload": stringify(payload) })),
             )
@@ -314,6 +331,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("article/suggestion/delete/{article_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -328,6 +346,7 @@ impl Client {
         let response: ArticlePayloadResponse = self
             .send(
                 self.post(format!("article/suggestion/publish/{article_id}"))
+                    .no_retry()
                     .query("is_signed", signed)
                     .with_token(),
             )

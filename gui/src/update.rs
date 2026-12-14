@@ -139,23 +139,33 @@ pub(crate) async fn latest_tag(http: &reqwest::Client, repo: &str) -> Result<Str
 }
 
 async fn latest_release_json(http: &reqwest::Client, repo: &str) -> Result<String, String> {
-    http.get(format!(
-        "https://api.github.com/repos/{repo}/releases/latest"
-    ))
-    // GitHub's API turns away requests that do not say who they are.
-    .header(
-        reqwest::header::USER_AGENT,
-        concat!("AniRust/", env!("CARGO_PKG_VERSION")),
-    )
-    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-    .timeout(Duration::from_secs(15))
-    .send()
-    .await
-    .and_then(reqwest::Response::error_for_status)
-    .map_err(|e| e.to_string())?
-    .text()
-    .await
-    .map_err(|e| e.to_string())
+    let response = http
+        .get(format!(
+            "https://api.github.com/repos/{repo}/releases/latest"
+        ))
+        // GitHub's API turns away requests that do not say who they are.
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("AniRust/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.to_string())?;
+    bounded_text(response, 4 * 1024 * 1024).await
+}
+
+async fn bounded_text(mut response: reqwest::Response, limit: usize) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("release metadata exceeds size limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 /// How this copy of the program was installed, which decides whether and
@@ -256,10 +266,7 @@ fn detect_from(exe: Option<&Path>, appimage: Option<PathBuf>, flatpak: bool) -> 
 /// Whether files can be made in `dir`, tried rather than guessed from
 /// permission bits.
 fn writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".anirust-write-test-{}", std::process::id()));
-    let made = std::fs::File::create(&probe).is_ok();
-    let _ = std::fs::remove_file(&probe);
-    made
+    tempfile::NamedTempFile::new_in(dir).is_ok()
 }
 
 /// How far an update has got, for the line on screen.
@@ -295,6 +302,8 @@ pub async fn install(
         .asset(&format!("{name}.minisig"))
         .ok_or_else(|| format!("the release has no signature for {name}"))?;
 
+    #[cfg(unix)]
+    let lock = lock_installation(&install)?;
     // Beside an AppImage, so the last step is a rename on one filesystem;
     // in the cache otherwise.
     let dir = match &install {
@@ -307,7 +316,8 @@ pub async fn install(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
-    let file = dir.join(format!("{name}.partial"));
+    let work = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
+    let file = work.path().join(format!("{name}.partial"));
 
     let response = http
         .get(&asset.url)
@@ -324,6 +334,9 @@ pub async fn install(
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
+        if done + chunk.len() as u64 > 2 * 1024 * 1024 * 1024 {
+            return Err("update exceeds size limit".into());
+        }
         tokio::io::AsyncWriteExt::write_all(&mut out, &chunk)
             .await
             .map_err(|e| e.to_string())?;
@@ -335,25 +348,42 @@ pub async fn install(
         .map_err(|e| e.to_string())?;
     drop(out);
 
-    let signature = http
+    let response = http
         .get(&signature.url)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
         .map_err(|e| e.to_string())?;
+    let signature = bounded_text(response, 16384).await?;
 
     report(Progress::Installing);
     tokio::task::spawn_blocking(move || {
+        // A cancelled async caller cannot stop this worker halfway through.
+        #[cfg(unix)]
+        let _lock = lock;
         let placed = verify(&file, &signature, RELEASE_KEY, &name)
             .and_then(|()| put_in_place(&install, &file, release.version));
-        let _ = std::fs::remove_file(&file);
+        if placed.is_ok() && matches!(install, Install::WindowsSetup) {
+            // The Windows installer starts only after this task returns.
+            let _ = work.keep();
+        }
         placed
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(unix)]
+fn lock_installation(install: &Install) -> Result<std::fs::File, String> {
+    let path = match install {
+        Install::AppImage(path) | Install::Archive(path) | Install::MacApp(path) => path,
+        _ => return Err("unsupported installation".into()),
+    };
+    let parent = path.parent().ok_or("missing install parent")?;
+    let lock = std::fs::File::open(parent).map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|e| format!("locking installation: {e}"))?;
+    Ok(lock)
 }
 
 /// Checks `file` against a minisign signature by `key`. The signature's
@@ -412,10 +442,9 @@ fn put_in_place(install: &Install, file: &Path, version: Version) -> Result<Laun
             })
         }
         Install::Archive(app) => {
-            let fresh = app.with_extension("new");
-            let old = app.with_extension("old");
-            let _ = std::fs::remove_dir_all(&fresh);
-            let _ = std::fs::remove_dir_all(&old);
+            let prefix = app.parent().ok_or("missing install parent")?;
+            let work = tempfile::tempdir_in(prefix).map_err(|e| e.to_string())?;
+            let fresh = work.path().join("app");
             unpack_archive(file, &fresh)?;
             if !fresh.join("anirust").is_file() {
                 let _ = std::fs::remove_dir_all(&fresh);
@@ -423,17 +452,19 @@ fn put_in_place(install: &Install, file: &Path, version: Version) -> Result<Laun
             }
             // Swapped whole, so an interrupted update never leaves half of
             // each version.
-            std::fs::rename(app, &old).map_err(|e| e.to_string())?;
-            if let Err(error) = std::fs::rename(&fresh, app) {
-                let _ = std::fs::rename(&old, app);
+            let marker = work.path().join("marker");
+            std::fs::write(&marker, format!("package=tarball\nversion={version}\n"))
+                .map_err(|e| e.to_string())?;
+            exchange(&fresh, app)?;
+            if let Err(error) = std::fs::rename(&marker, prefix.join(".install")) {
+                if let Err(rollback) = exchange(&fresh, app) {
+                    let kept = work.keep();
+                    return Err(format!(
+                        "{error}; rollback: {rollback}; the update was kept at {}",
+                        kept.display()
+                    ));
+                }
                 return Err(error.to_string());
-            }
-            let _ = std::fs::remove_dir_all(&old);
-            if let Some(prefix) = app.parent() {
-                let _ = std::fs::write(
-                    prefix.join(".install"),
-                    format!("package=tarball\nversion={version}\n"),
-                );
             }
             Ok(Launch {
                 program: app.join("anirust"),
@@ -466,29 +497,16 @@ fn make_executable(_file: &Path) -> Result<(), String> {
 /// Unpacks the Linux archive into `into`, without its top folder, keeping
 /// each file's mode: the launcher and the programs must stay executable.
 fn unpack_archive(archive: &Path, into: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
+    std::fs::create_dir(into).map_err(|e| e.to_string())?;
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
-    tar.set_preserve_permissions(true);
-    for entry in tar.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path().map_err(|e| e.to_string())?.into_owned();
-        // Refuses anything that would climb out of `into`.
-        let Some(relative) = crate::runtimes::without_top(&path) else {
-            continue;
-        };
-        let out = into.join(relative);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        entry.unpack(&out).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    crate::runtimes::unpack_tar(flate2::read::GzDecoder::new(file), into, |_| true)
 }
 
 /// Mounts the disk image, copies its bundle beside the running one, and
 /// swaps the two.
 fn replace_app_from_dmg(dmg: &Path, app: &Path) -> Result<(), String> {
+    let work = tempfile::tempdir_in(app.parent().ok_or("missing install parent")?)
+        .map_err(|e| e.to_string())?;
     let mount = dmg.with_extension("mount");
     let _ = std::fs::create_dir_all(&mount);
     let run = |program: &str, args: &[&std::ffi::OsStr]| -> Result<(), String> {
@@ -512,8 +530,7 @@ fn replace_app_from_dmg(dmg: &Path, app: &Path) -> Result<(), String> {
             dmg.as_os_str(),
         ],
     )?;
-    let fresh = app.with_extension("app-new");
-    let _ = std::fs::remove_dir_all(&fresh);
+    let fresh = work.path().join("AniRust.app");
     let copied = run(
         "ditto",
         &[mount.join("AniRust.app").as_os_str(), fresh.as_os_str()],
@@ -524,15 +541,21 @@ fn replace_app_from_dmg(dmg: &Path, app: &Path) -> Result<(), String> {
     );
     let _ = std::fs::remove_dir(&mount);
     copied?;
-    let old = app.with_extension("app-old");
-    let _ = std::fs::remove_dir_all(&old);
-    std::fs::rename(app, &old).map_err(|e| e.to_string())?;
-    if let Err(error) = std::fs::rename(&fresh, app) {
-        let _ = std::fs::rename(&old, app);
-        return Err(error.to_string());
+    exchange(&fresh, app)
+}
+
+// On success the private staging directory owns the previous installation.
+pub(crate) fn exchange(fresh: &Path, app: &Path) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, fresh, CWD, app, RenameFlags::EXCHANGE).map_err(|e| e.to_string())
     }
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (fresh, app);
+        Err("atomic application replacement unavailable".into())
+    }
 }
 
 /// Starts what an update left to start.
@@ -806,6 +829,18 @@ mod tests {
     }
 
     #[test]
+    fn checking_writability_preserves_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir
+            .path()
+            .join(format!(".anirust-write-test-{}", std::process::id()));
+        std::fs::write(&sentinel, "untouched").unwrap();
+        assert!(writable(dir.path()));
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "untouched");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
     fn versions_compare_by_number_not_by_text() {
         assert!(Version::parse("1.10.0") > Version::parse("1.9.3"));
         assert_eq!(Version::parse("v1.0.2"), Some(Version(1, 0, 2)));
@@ -895,6 +930,28 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn simultaneous_updaters_cannot_publish_into_the_same_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let install = Install::Archive(root.path().join("app"));
+        let lock = lock_installation(&install).unwrap();
+        assert!(lock_installation(&install).is_err());
+        drop(lock);
+        assert!(lock_installation(&install).is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn failed_exchange_preserves_the_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::write(app.join("anirust"), "previous").unwrap();
+        assert!(exchange(&root.path().join("missing"), &app).is_err());
+        assert_eq!(std::fs::read(app.join("anirust")).unwrap(), b"previous");
+    }
+
     /// The Linux archive over the one install.sh put there: swapped whole,
     /// the launcher still executable, the marker moved on.
     #[cfg(unix)]
@@ -902,8 +959,8 @@ mod tests {
     fn an_archive_update_replaces_the_folder_whole() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root =
-            std::env::temp_dir().join(format!("anirust-archive-test-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         let app = root.join("app");
         std::fs::create_dir_all(app.join("bin")).unwrap();
         std::fs::write(app.join("anirust"), b"old launcher").unwrap();
@@ -936,6 +993,14 @@ mod tests {
             tar.into_inner().unwrap().finish().unwrap();
         }
 
+        // Simulate a failure publishing the marker after the directory swap.
+        let marker = root.join(".install");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert!(put_in_place(&Install::Archive(app.clone()), &archive, Version(9, 9, 9)).is_err());
+        assert_eq!(std::fs::read(app.join("anirust")).unwrap(), b"old launcher");
+        assert!(app.join("left-over.so").exists());
+        std::fs::remove_dir(&marker).unwrap();
         let launch =
             put_in_place(&Install::Archive(app.clone()), &archive, Version(9, 9, 9)).unwrap();
         assert_eq!(launch.program, app.join("anirust"));
@@ -951,7 +1016,6 @@ mod tests {
                 .unwrap()
                 .contains("version=9.9.9")
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

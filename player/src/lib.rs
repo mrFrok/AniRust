@@ -164,6 +164,9 @@ pub enum Error {
     /// A job was stopped before it was through.
     #[error("cancelled")]
     Cancelled,
+    /// One of the player's own threads could not be started.
+    #[error("starting a player thread: {0}")]
+    Thread(#[from] std::io::Error),
     /// The VapourSynth script failed; the note it left says how.
     #[error("the filter failed:\n{0}")]
     Filter(String),
@@ -361,6 +364,10 @@ pub struct Player {
     video_filters: std::sync::Mutex<VideoFilters>,
     /// The display's refresh rate as last told, for scripts that aim at it.
     display_fps: std::sync::Mutex<Option<f64>>,
+    /// Serialises [`Player::start_background`], which has to start both
+    /// threads before it publishes `background`: whoever holds this is the
+    /// only one starting them, so a partly started player cannot be seen.
+    background_start: std::sync::Mutex<()>,
     /// The threads that keep mpv's pauses off the caller's, once started.
     background: std::sync::OnceLock<background::Background>,
     /// What the status thread read last.
@@ -433,6 +440,7 @@ impl Player {
                 script: None,
             }),
             display_fps: std::sync::Mutex::new(None),
+            background_start: std::sync::Mutex::new(()),
             background: std::sync::OnceLock::new(),
             status: std::sync::Mutex::new(Status::default()),
         };

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Vendored copy of the official Material 3 component set, taken from
-/// `ui-libraries/material/src` of slint-ui/slint at tag v1.19.0. It is versioned
-/// in lockstep with Slint, so it moves together with the `slint` dependency.
+/// `ui-libraries/material/src` of slint-ui/slint at tag v1.19.0. Local changes
+/// cover reduced motion, mouse dragging and keyboard focus.
 ///
 /// Vendored rather than fetched: this is the only component library Slint
 /// ships, it has no crates.io package, and a UI that silently changes shape

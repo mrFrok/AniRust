@@ -160,9 +160,9 @@ pub fn refresh_count(window: &MainWindow, client: &Client) {
         return;
     }
     let weak = window.as_weak();
-    let api = client.clone();
-    tasks::spawn(
-        async move { api.notification_count().await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.notification_count().await },
         move |count| {
             let Some(window) = weak.upgrade() else { return };
             match count {
@@ -223,9 +223,9 @@ fn fetch(window: &MainWindow, state: &Rc<RefCell<NotificationsState>>, client: &
     window.set_notifications_loading(true);
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move { api.notifications(list, page).await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.notifications(list, page).await },
         move |result| {
             let Some(window) = weak.upgrade() else { return };
             if state.borrow().generation != generation {
@@ -264,10 +264,10 @@ pub fn mark_all_seen(
     window.set_unseen(0);
 
     let weak = window.as_weak();
-    let api = client.clone();
     let mine = client.clone();
-    tasks::spawn(
-        async move { api.notifications_read().await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.notifications_read().await },
         move |result| {
             if let Err(error) = result {
                 tracing::warn!(%error, "the notifications were not marked seen");
@@ -285,10 +285,10 @@ pub fn mark_all_seen(
 pub fn clear_all(window: &MainWindow, state: &Rc<RefCell<NotificationsState>>, client: &Client) {
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
     let mine = client.clone();
-    tasks::spawn(
-        async move { api.notifications_delete_all().await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.notifications_delete_all().await },
         move |result| {
             let Some(window) = weak.upgrade() else { return };
             match result {
@@ -329,9 +329,9 @@ pub fn delete(
     let id = removed.id;
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move { api.notification_delete(delete, id).await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.notification_delete(delete, id).await },
         move |result| {
             let Err(error) = result else { return };
             tracing::warn!(%error, id, "the notification was not deleted");
@@ -374,9 +374,9 @@ pub fn load_switches(window: &MainWindow, client: &Client) {
         return;
     }
     let weak = window.as_weak();
-    let api = client.clone();
-    tasks::spawn(
-        async move { api.notification_preferences().await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.notification_preferences().await },
         move |result| {
             let Some(window) = weak.upgrade() else { return };
             match result {
@@ -411,10 +411,10 @@ pub fn flip(window: &MainWindow, client: &Client, index: i32) {
         return;
     };
     let weak = window.as_weak();
-    let api = client.clone();
     let mine = client.clone();
-    tasks::spawn(
-        async move { api.notification_switch(switch).await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.notification_switch(switch).await },
         move |result| {
             if let Err(error) = result {
                 tracing::warn!(%error, ?switch, "the setting was not changed");

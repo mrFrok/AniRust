@@ -22,11 +22,30 @@ const ADMINISTRATOR: i32 = 1;
 /// The channel being run, and the lists on its tabs.
 #[derive(Default)]
 pub struct AdminState {
+    list_request: Rc<()>,
+    search_request: Rc<()>,
     channel: Option<Channel>,
     suggested: Vec<Article>,
     admins: Vec<ProfileCompact>,
     blocked: Vec<ProfileCompact>,
     found: Vec<ProfileCompact>,
+}
+
+impl AdminState {
+    /// Starts over on `channel`: every list and search still in flight belonged
+    /// to the previous one and its answer is no longer wanted.
+    fn begin(&mut self, channel: Option<Channel>) {
+        *self = Self {
+            channel,
+            ..Self::default()
+        };
+    }
+}
+
+/// Whether an answer is the one still wanted: the token of the request that
+/// asked for it is the current one.
+fn is_wanted(current: &Rc<()>, request: &Rc<()>) -> bool {
+    Rc::ptr_eq(current, request)
 }
 
 /// Everything the sheet's buttons need.
@@ -37,7 +56,7 @@ pub struct Context<'a> {
     pub http: reqwest::Client,
 }
 
-fn reset(window: &MainWindow) {
+pub fn reset(window: &MainWindow) {
     window.set_admin_message("".into());
     window.set_admin_busy(false);
     window.set_admin_loading(false);
@@ -51,7 +70,7 @@ fn reset(window: &MainWindow) {
 
 /// The sheet on a new channel: settings only.
 pub fn create(cx: &Context<'_>) {
-    *cx.state.borrow_mut() = AdminState::default();
+    cx.state.borrow_mut().begin(None);
     reset(cx.window);
     cx.window.set_admin_creating(true);
     cx.window.set_admin_creator(true);
@@ -74,10 +93,7 @@ pub fn open(cx: &Context<'_>, channel: Channel) {
         .set_admin_commenting(channel.is_commenting_enabled);
     cx.window
         .set_admin_suggestions(channel.is_article_suggestion_enabled);
-    *cx.state.borrow_mut() = AdminState {
-        channel: Some(channel),
-        ..AdminState::default()
-    };
+    cx.state.borrow_mut().begin(Some(channel));
     cx.window.set_admin_open(true);
 }
 
@@ -100,9 +116,9 @@ pub fn save(cx: &Context<'_>, done: impl FnOnce(&MainWindow, Channel) + 'static)
     window.set_admin_message("".into());
     let weak = window.as_weak();
     let state = Rc::clone(cx.state);
-    let api = (**cx.client).clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        cx.client,
+        |api| async move {
             match id {
                 Some(id) => api.channel_edit(id, &settings).await,
                 None => api.channel_create(&settings).await,
@@ -137,23 +153,26 @@ pub fn create_blog(
     done: impl FnOnce(&MainWindow, Channel) + 'static,
 ) {
     let weak = window.as_weak();
-    let api = client.clone();
-    tasks::spawn(async move { api.blog_create().await }, move |result| {
-        let Some(window) = weak.upgrade() else { return };
-        match result {
-            Ok(blog) => done(&window, blog),
-            Err(error) => {
-                // The service refuses accounts it does not trust yet; the
-                // feed says so where the button was.
-                tracing::info!(%error, "the blog was not started");
-                window.set_feed_notice(if window.get_lang() == "ru" {
-                    "Блог пока не завести: сервису мало репутации аккаунта.".into()
-                } else {
-                    "No blog yet: the service wants more reputation first.".into()
-                });
+    tasks::spawn_session(
+        client,
+        |api| async move { api.blog_create().await },
+        move |result| {
+            let Some(window) = weak.upgrade() else { return };
+            match result {
+                Ok(blog) => done(&window, blog),
+                Err(error) => {
+                    // The service refuses accounts it does not trust yet; the
+                    // feed says so where the button was.
+                    tracing::info!(%error, "the blog was not started");
+                    window.set_feed_notice(if window.get_lang() == "ru" {
+                        "Блог пока не завести: сервису мало репутации аккаунта.".into()
+                    } else {
+                        "No blog yet: the service wants more reputation first.".into()
+                    });
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +185,9 @@ pub fn change_picture(cx: &Context<'_>, cover: bool) {
         return;
     };
     let weak = cx.window.as_weak();
-    let api = (**cx.client).clone();
+    // Bound before the chooser opens: a picture picked for one account must not
+    // be uploaded with the next one's session after a sign-out.
+    let owner = cx.client.for_session();
     // Opened from the UI thread, which is the one macOS insists on.
     let picked = slint::spawn_local(async move {
         let Some(file) = rfd::AsyncFileDialog::new()
@@ -178,6 +199,9 @@ pub fn change_picture(cx: &Context<'_>, cover: bool) {
         };
         let name = file.file_name();
         let bytes = file.read().await;
+        if !owner.is_current() {
+            return;
+        }
         let Some(window) = weak.upgrade() else { return };
         let Some(mime) = crate::settings::mime_of(&name).filter(|_| !bytes.is_empty()) else {
             window.set_admin_message("avatar-unreadable".into());
@@ -185,8 +209,9 @@ pub fn change_picture(cx: &Context<'_>, cover: bool) {
         };
         window.set_admin_busy(true);
         let weak = window.as_weak();
-        tasks::spawn(
-            async move {
+        tasks::spawn_session(
+            &owner,
+            |api| async move {
                 if cover {
                     api.channel_cover_upload(id, &name, mime, bytes).await
                 } else {
@@ -238,7 +263,7 @@ fn simple<T, F>(
     cx.window.set_admin_message("".into());
     let weak = cx.window.as_weak();
     let state = Rc::clone(cx.state);
-    tasks::spawn(work((**cx.client).clone()), move |result| {
+    tasks::spawn_session(cx.client, work, move |result| {
         let Some(window) = weak.upgrade() else { return };
         window.set_admin_busy(false);
         match result {
@@ -279,24 +304,32 @@ fn load_suggested(cx: &Context<'_>) {
     cx.window.set_admin_loading(true);
     let weak = cx.window.as_weak();
     let state = Rc::clone(cx.state);
-    let api = (**cx.client).clone();
-    tasks::spawn(async move { api.suggestions(id, 0).await }, move |result| {
-        let Some(window) = weak.upgrade() else { return };
-        window.set_admin_loading(false);
-        let posts = result.map(|p| p.content).unwrap_or_else(|error| {
-            tracing::warn!(%error, id, "the suggested posts were not loaded");
-            Vec::new()
-        });
-        let items: Vec<SuggestionItem> = posts
-            .iter()
-            .map(|post| SuggestionItem {
-                author: post.author.login.as_str().into(),
-                text: post.plain_text().into(),
-            })
-            .collect();
-        window.set_admin_suggested(slint::ModelRc::new(VecModel::from(items)));
-        state.borrow_mut().suggested = posts;
-    });
+    let request = Rc::new(());
+    state.borrow_mut().list_request = request.clone();
+    tasks::spawn_session(
+        cx.client,
+        |api| async move { api.suggestions(id, 0).await },
+        move |result| {
+            if !is_wanted(&state.borrow().list_request, &request) {
+                return;
+            }
+            let Some(window) = weak.upgrade() else { return };
+            window.set_admin_loading(false);
+            let posts = result.map(|p| p.content).unwrap_or_else(|error| {
+                tracing::warn!(%error, id, "the suggested posts were not loaded");
+                Vec::new()
+            });
+            let items: Vec<SuggestionItem> = posts
+                .iter()
+                .map(|post| SuggestionItem {
+                    author: post.author.login.as_str().into(),
+                    text: post.plain_text().into(),
+                })
+                .collect();
+            window.set_admin_suggested(slint::ModelRc::new(VecModel::from(items)));
+            state.borrow_mut().suggested = posts;
+        },
+    );
 }
 
 /// The administrators, or those blocked.
@@ -307,10 +340,12 @@ fn load_people(cx: &Context<'_>, blocked: bool) {
     cx.window.set_admin_loading(true);
     let weak = cx.window.as_weak();
     let state = Rc::clone(cx.state);
-    let api = (**cx.client).clone();
+    let request = Rc::new(());
+    state.borrow_mut().list_request = request.clone();
     let http = cx.http.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        cx.client,
+        |api| async move {
             if blocked {
                 api.channel_blocked(id, 0).await
             } else {
@@ -318,6 +353,9 @@ fn load_people(cx: &Context<'_>, blocked: bool) {
             }
         },
         move |result| {
+            if !is_wanted(&state.borrow().list_request, &request) {
+                return;
+            }
             let Some(window) = weak.upgrade() else { return };
             window.set_admin_loading(false);
             let people: Vec<ProfileCompact> = result
@@ -457,6 +495,8 @@ fn reload_tab(window: &MainWindow, _state: &Rc<RefCell<AdminState>>, tab: i32) {
 
 /// Finds the channel's subscribers by name, to promote or to block.
 pub fn search(cx: &Context<'_>, query: String) {
+    let request = Rc::new(());
+    cx.state.borrow_mut().search_request = request.clone();
     let query = query.trim().to_owned();
     let Some(id) = cx.state.borrow().channel.as_ref().map(|c| c.id) else {
         return;
@@ -466,11 +506,14 @@ pub fn search(cx: &Context<'_>, query: String) {
     }
     let weak = cx.window.as_weak();
     let state = Rc::clone(cx.state);
-    let api = (**cx.client).clone();
     let http = cx.http.clone();
-    tasks::spawn(
-        async move { api.search_subscribers(id, &query, 0).await },
+    tasks::spawn_session(
+        cx.client,
+        |api| async move { api.search_subscribers(id, &query, 0).await },
         move |result| {
+            if !is_wanted(&state.borrow().search_request, &request) {
+                return;
+            }
             let Some(window) = weak.upgrade() else { return };
             let people: Vec<ProfileCompact> = result
                 .map(|page| page.content.into_iter().map(|m| m.profile).collect())
@@ -479,4 +522,25 @@ pub fn search(cx: &Context<'_>, query: String) {
             state.borrow_mut().found = people;
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdminState, is_wanted};
+
+    #[test]
+    fn opening_another_channel_leaves_the_previous_lists_unwanted() {
+        let mut state = AdminState::default();
+        let list = state.list_request.clone();
+        let search = state.search_request.clone();
+        assert!(is_wanted(&state.list_request, &list));
+
+        state.begin(Some(anirust_api::Channel {
+            id: 2,
+            ..anirust_api::Channel::default()
+        }));
+        assert!(!is_wanted(&state.list_request, &list));
+        assert!(!is_wanted(&state.search_request, &search));
+        assert_eq!(state.channel.map(|c| c.id), Some(2));
+    }
 }

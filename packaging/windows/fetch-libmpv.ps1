@@ -11,21 +11,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Asked without a token, GitHub's API allows 60 requests an hour to an
-# address, and CI runners share theirs; with one (GITHUB_TOKEN, which CI
-# hands every job) the limit is the token's own.
-$headers = @{}
-if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
-$release = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
-$asset = $release.assets |
-    Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } |
-    Select-Object -First 1
-if (-not $asset) { throw "no mpv-dev-x86_64 archive in the latest release" }
+$asset = "mpv-dev-x86_64-20261210-git-afd386480c.7z"
+$digest = "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
 
 New-Item -ItemType Directory -Force $Destination | Out-Null
-$archive = Join-Path $env:RUNNER_TEMP ($asset.name)
-if (-not $env:RUNNER_TEMP) { $archive = Join-Path ([IO.Path]::GetTempPath()) $asset.name }
-Invoke-WebRequest $asset.browser_download_url -OutFile $archive
+$archive = Join-Path ([IO.Path]::GetTempPath()) $asset
+Invoke-WebRequest "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/$asset" -OutFile $archive
+if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $digest) { throw "libmpv checksum mismatch" }
 7z x $archive "-o$Destination" -y | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "7z could not unpack $archive" }
 

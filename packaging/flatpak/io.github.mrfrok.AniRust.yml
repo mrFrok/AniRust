@@ -63,6 +63,8 @@ modules:
         sha256: 86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116
 
   - name: libass
+    post-install:
+      - install -Dm644 COPYING /app/share/licenses/libass/COPYING
     config-opts:
       - --disable-static
       - --enable-asm
@@ -74,6 +76,8 @@ modules:
         sha256: 2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc
 
   - name: zimg
+    post-install:
+      - install -Dm644 COPYING /app/share/licenses/zimg/COPYING
     config-opts:
       - --disable-static
     sources:
@@ -84,6 +88,8 @@ modules:
   # Decoding only, which is all the player asks of it; the command-line
   # ffmpeg stays, because episode downloads remux through it.
   - name: ffmpeg
+    post-install:
+      - install -Dm644 -t /app/share/licenses/ffmpeg LICENSE.md COPYING.GPLv2 COPYING.GPLv3 COPYING.LGPLv2.1 COPYING.LGPLv3
     config-opts:
       - --disable-debug
       - --disable-doc
@@ -104,6 +110,8 @@ modules:
         sha256: cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635
 
   - name: vapoursynth
+    post-install:
+      - install -Dm644 COPYING.LESSER /app/share/licenses/vapoursynth/COPYING.LESSER
     config-opts:
       - --with-python-prefix=${FLATPAK_DEST}
     sources:
@@ -114,6 +122,8 @@ modules:
   # Meson picks lib64 under /app on its own, where neither pkg-config nor the
   # loader looks: the meson modules are told lib, like the rest.
   - name: libplacebo
+    post-install:
+      - install -Dm644 LICENSE /app/share/licenses/libplacebo/LICENSE
     buildsystem: meson
     config-opts:
       - --libdir=lib
@@ -130,6 +140,8 @@ modules:
   # mpv as it is released: inside the sandbox VapourSynth is always there,
   # so the filter links it directly, without the Linux archive's patch.
   - name: mpv
+    post-install:
+      - install -Dm644 -t /app/share/licenses/mpv Copyright LICENSE.GPL LICENSE.LGPL
     buildsystem: meson
     config-opts:
       - --libdir=lib
@@ -205,7 +217,11 @@ modules:
         CARGO_HOME: /app/rust/cargo
     build-commands:
       - mkdir -p /app/rust
-      - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
+      - chmod +x rustup-init && ./rustup-init -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
+    sources:
+      - type: file
+        url: https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+        sha256: 20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
 
   - name: anirust
     buildsystem: simple
@@ -225,6 +241,7 @@ modules:
       - install -Dm644 packaging/linux/io.github.mrfrok.AniRust.metainfo.xml -t /app/share/metainfo
       - install -Dm644 packaging/icons/anirust.svg /app/share/icons/hicolor/scalable/apps/io.github.mrfrok.AniRust.svg
       - install -Dm644 -t /app/share/licenses/anirust LICENSE
+      - sh packaging/notices.sh /app/share/licenses/anirust
     sources:
       - type: dir
         path: ../..

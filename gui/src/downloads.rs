@@ -397,7 +397,7 @@ fn pump(
                     variants: vec![anirust_extract::StreamVariant {
                         height: anirust_extract::UNKNOWN_HEIGHT,
                         kind: anirust_extract::StreamKind::classify(None, &job.url),
-                        url: job.url.clone(),
+                        url: anirust_extract::media_url(&job.url).map_err(|e| e.to_string())?,
                     }],
                     ..Default::default()
                 }

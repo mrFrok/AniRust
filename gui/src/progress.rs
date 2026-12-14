@@ -11,7 +11,7 @@
 //! switches voice-over part-way through is still in the same episode, and
 //! starting them over would be the wrong answer to a question they did not ask.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -55,8 +55,8 @@ impl Entry {
 pub struct Store {
     path: Option<PathBuf>,
     entries: HashMap<String, Entry>,
-    /// Whether anything has changed since the last write.
-    dirty: bool,
+    /// Includes removed keys, so a flush only changes episodes touched here.
+    dirty: HashSet<String>,
 }
 
 impl Store {
@@ -87,7 +87,7 @@ impl Store {
         Self {
             path: Some(path),
             entries,
-            dirty: false,
+            dirty: HashSet::new(),
         }
     }
 
@@ -127,7 +127,7 @@ impl Store {
 
         entry.position_ms = i64::try_from(at.as_millis()).unwrap_or(i64::MAX);
         entry.finished |= finished;
-        self.dirty = true;
+        self.dirty.insert(Self::key(release_id, position));
 
         newly_finished
     }
@@ -144,7 +144,7 @@ impl Store {
         } else {
             self.entries.remove(&key);
         }
-        self.dirty = true;
+        self.dirty.insert(Self::key(release_id, position));
     }
 
     /// Puts back what was there before a change that the server refused.
@@ -158,39 +158,79 @@ impl Store {
                 self.entries.remove(&key);
             }
         }
-        self.dirty = true;
+        self.dirty.insert(Self::key(release_id, position));
     }
 
     /// Writes the store out, if anything changed.
     pub fn flush(&mut self) {
-        if !self.dirty {
+        if self.dirty.is_empty() {
             return;
         }
         let Some(path) = &self.path else { return };
 
-        if let Err(error) = write_json(path, &self.entries) {
+        if let Err(error) = write_json(path, &self.entries, &self.dirty) {
             tracing::warn!(%error, path = %path.display(), "could not save watch positions");
             return;
         }
-        self.dirty = false;
+        self.dirty.clear();
     }
 }
 
-fn write_json(path: &PathBuf, entries: &HashMap<String, Entry>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn write_json(
+    path: &std::path::Path,
+    entries: &HashMap<String, Entry>,
+    dirty: &HashSet<String>,
+) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    let mut merged: HashMap<String, Entry> = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(e) => return Err(e),
+    };
+    for key in dirty {
+        if let Some(entry) = entries.get(key) {
+            merged.insert(key.clone(), *entry);
+        } else {
+            merged.remove(key);
+        }
     }
-
-    // Through a temporary file: a half-written store is worse than none, and
-    // the process can be killed at any point while a video is playing.
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, serde_json::to_vec_pretty(entries)?)?;
-    std::fs::rename(&temporary, path)
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temporary, &merged)?;
+    temporary.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_windows_merge_changes_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let open = || Store {
+            path: Some(path.clone()),
+            ..Store::default()
+        };
+        let (mut a, mut b) = (open(), open());
+        a.set_finished(1, 1, true);
+        a.flush();
+        b.set_finished(2, 1, true);
+        b.flush();
+        a.set_finished(1, 1, false);
+        a.flush();
+        let saved: HashMap<String, Entry> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved["2/1"].finished);
+    }
 
     #[test]
     fn a_few_seconds_in_is_not_a_place_to_resume_from() {

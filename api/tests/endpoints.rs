@@ -13,10 +13,12 @@
 // captured. These tests are about what goes out.
 
 use anirust_api::{
-    Client, CommentModeration, CommentSort, CommentTarget, CommentVote, EpisodeSort, Filter,
-    FilterSort, ProfileList, SearchBy,
+    Bookmarks, Client, CommentModeration, CommentSort, CommentTarget, CommentVote, EpisodeSort,
+    Filter, FilterSort, NotificationSwitch, Privacy, ProfileList, SearchBy,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use wiremock::matchers::{body_json, body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -191,8 +193,286 @@ endpoint! {
 endpoint! {
     sign_in: "POST" "/auth/signIn",
     token: false,
-    reply: json!({ "code": 0, "profile": {}, "profileToken": { "id": 1, "token": "t" } }),
+    reply: json!({ "code": 0, "profile": {"id": 5}, "profileToken": { "id": 1, "token": "t" } }),
     call: |c| c.sign_in("login", "password"),
+}
+
+#[tokio::test]
+async fn sign_in_requires_both_account_id_and_nonempty_token() {
+    for (id, token) in [(0, json!("valid")), (5, Value::Null), (5, json!("  "))] {
+        let server = MockServer::start().await;
+        Mock::given(path("/auth/signIn"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "code": 0, "profile": {"id": id}, "profileToken": {"token": token}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(client(&server).sign_in("login", "password").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn missing_ack_code_is_not_success() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        client(&server).history_delete(7).await,
+        Err(anirust_api::Error::Decode { .. })
+    ));
+}
+
+#[tokio::test]
+async fn raw_and_redirects_cannot_send_credentials_to_another_origin() {
+    let api = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page()))
+        .expect(0)
+        .mount(&other)
+        .await;
+    Mock::given(path("/history/0"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", other.uri()))
+        .expect(1)
+        .mount(&api)
+        .await;
+    let client = client(&api);
+    assert!(matches!(
+        client.raw(reqwest::Method::GET, &other.uri(), &[]).await,
+        Err(anirust_api::Error::ForeignOrigin)
+    ));
+    assert!(matches!(
+        client.history(0).await,
+        Err(anirust_api::Error::Status {
+            status: reqwest::StatusCode::FOUND
+        })
+    ));
+}
+
+#[tokio::test]
+async fn lost_mutation_response_does_not_repeat_the_write_on_any_mirror() {
+    let server = MockServer::start().await;
+    let mirror = MockServer::start().await;
+    let api = Client::builder()
+        .base_urls([server.uri(), mirror.uri()])
+        .token(TOKEN)
+        .build()
+        .unwrap();
+    for (target, calls) in [(&server, 1), (&mirror, 0)] {
+        for verb in ["GET", "POST"] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(calls)
+                .mount(target)
+                .await;
+        }
+    }
+    assert!(
+        api.comment_add(CommentTarget::Article, 9, "test", false, None)
+            .await
+            .is_err()
+    );
+    assert!(api.comment_delete(CommentTarget::Article, 9).await.is_err());
+}
+
+/// A client that would retry a transient failure twice, for checking what is
+/// allowed to be sent again.
+fn retrying_client(server: &MockServer) -> Client {
+    Client::builder()
+        .base_urls([server.uri()])
+        .token(TOKEN)
+        .max_retries(2)
+        .build()
+        .expect("a client for the local server")
+}
+
+#[tokio::test]
+async fn a_read_is_still_retried_after_a_transient_failure() {
+    let server = MockServer::start().await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::clone(&attempts);
+    Mock::given(method("GET"))
+        .and(path("/history/0"))
+        .respond_with(move |_: &wiremock::Request| {
+            if answered.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(page())
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    retrying_client(&server)
+        .history(0)
+        .await
+        .expect("the second attempt is answered");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_post_that_only_reads_is_still_retried() {
+    let server = MockServer::start().await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::clone(&attempts);
+    Mock::given(method("POST"))
+        .and(path("/search/profiles/0"))
+        .respond_with(move |_: &wiremock::Request| {
+            if answered.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(page())
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    retrying_client(&server)
+        .search_profiles("sakura", 0)
+        .await
+        .expect("a POST that only reads is sent again");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_read_falls_through_to_the_next_mirror() {
+    let server = MockServer::start().await;
+    let mirror = MockServer::start().await;
+    for (target, reply) in [
+        (&server, ResponseTemplate::new(503)),
+        (&mirror, ResponseTemplate::new(200).set_body_json(page())),
+    ] {
+        Mock::given(method("GET"))
+            .respond_with(reply)
+            .expect(1)
+            .mount(target)
+            .await;
+    }
+
+    Client::builder()
+        .base_urls([server.uri(), mirror.uri()])
+        .token(TOKEN)
+        .max_retries(0)
+        .build()
+        .unwrap()
+        .history(0)
+        .await
+        .expect("the mirror answers when the first one fails");
+}
+
+#[tokio::test]
+async fn writes_are_not_retried_even_behind_helpers() {
+    let server = MockServer::start().await;
+    for at in [
+        // GETs that change something.
+        "/profile/list/add/3/7",
+        "/favorite/add/7",
+        "/collectionFavorite/add/3",
+        "/profile/preference/notification/episode/edit",
+        // Posts that go through a shared helper.
+        "/channel/mute/9",
+        "/profile/preference/privacy/social/edit",
+        "/auth/signUp",
+        "/auth/signIn",
+        "/auth/google",
+        "/auth/firebase",
+        // Posts the account cannot afford to make twice.
+        "/import/bookmarks",
+        "/profile/deletion/request",
+        // A multipart upload through the same helper as the channel's pictures.
+        "/channel/avatar/upload/1",
+    ] {
+        Mock::given(path(at))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let api = retrying_client(&server);
+
+    assert!(api.profile_list_add(ProfileList::Watched, 7).await.is_err());
+    assert!(api.favorite_add(7).await.is_err());
+    assert!(api.collection_favorite_add(3).await.is_err());
+    assert!(
+        api.notification_switch(NotificationSwitch::Episodes)
+            .await
+            .is_err()
+    );
+    assert!(api.channel_mute(9).await.is_err());
+    assert!(api.privacy_edit(Privacy::Social, 0).await.is_err());
+    assert!(api.sign_in("login", "password").await.is_err());
+    assert!(
+        api.sign_in_with(anirust_api::Provider::Google, "t")
+            .await
+            .is_err()
+    );
+    assert!(api.firebase().await.is_err());
+    assert!(
+        api.sign_up("login", "mail@example.org", "password")
+            .await
+            .is_err()
+    );
+    assert!(
+        api.import_bookmarks("anixart", &Bookmarks::default())
+            .await
+            .is_err()
+    );
+    assert!(api.deletion_request("secret").await.is_err());
+    assert!(
+        api.channel_avatar_upload(1, "cover.png", "image/png", b"PNG".to_vec())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn retry_cannot_switch_accounts() {
+    let server = MockServer::start().await;
+    let api = Client::builder()
+        .base_urls([server.uri()])
+        .token(TOKEN)
+        .max_retries(1)
+        .build()
+        .unwrap();
+    let login = api.clone();
+    Mock::given(path("/history/0"))
+        .respond_with(move |_: &wiremock::Request| {
+            login.set_token(Some("another-account".into()));
+            ResponseTemplate::new(503)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        api.history(0).await,
+        Err(anirust_api::Error::SessionChanged)
+    ));
+}
+
+#[tokio::test]
+async fn stale_session_cannot_restore_a_rotated_token_or_read_new_history() {
+    let server = MockServer::start().await;
+    let api = client(&server);
+    let old = api.for_session();
+    api.set_token(None);
+    old.set_token(Some("late".into()));
+    assert!(!api.is_authenticated());
+    api.set_token(Some(TOKEN.into()));
+    assert!(!old.is_current());
+    assert!(matches!(
+        old.history(0).await,
+        Err(anirust_api::Error::SessionChanged)
+    ));
+    let current = api.for_session();
+    current.set_token(Some("rotated".into()));
+    assert_eq!(api.token().as_deref(), Some("rotated"));
+    assert!(!current.is_current());
 }
 
 endpoint! {

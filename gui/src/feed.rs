@@ -84,6 +84,24 @@ impl FeedState {
     }
 }
 
+pub fn reset(window: &MainWindow, state: &RefCell<FeedState>) {
+    let mut feed = state.borrow_mut();
+    *feed = FeedState {
+        generation: feed.next_generation(),
+        ..FeedState::new(Rc::clone(&feed.account))
+    };
+    drop(feed);
+    window.set_feed_tab(Tab::default().index());
+    window.set_feed_notice("".into());
+    window.set_feed_loading(false);
+    window.set_feed_can_write(false);
+    window.set_channel_open(false);
+    window.set_open_channel_item(Default::default());
+    window.set_posts(Default::default());
+    window.set_feed_channels(Default::default());
+    window.set_subscription_count(0);
+}
+
 /// Loads the tab that is up. Called on arriving at the feed and on switching
 /// tabs; without an account there is nothing to load, and the screen says so
 /// on its own.
@@ -117,10 +135,9 @@ pub fn open(
     window.set_feed_loading(true);
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             match tab {
                 Tab::Mine => api.feed(0).await,
                 Tab::Latest | Tab::Channels => api.feed_latest(0).await,
@@ -159,9 +176,9 @@ fn load_channels(
     window.set_feed_loading(true);
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             let mine = api
                 .subscriptions(0, 1)
                 .await
@@ -253,7 +270,7 @@ fn open_channel(
         state.open_channel = Some(channel.clone());
         state.next_generation()
     };
-    show_open_channel(window, &channel, &http);
+    show_open_channel(window, state, &channel, &http);
     window.set_channel_open(true);
     window.set_posts(slint::ModelRc::new(VecModel::<FeedPost>::default()));
     window.set_feed_loading(true);
@@ -262,9 +279,9 @@ fn open_channel(
     // with it, and its posts.
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move { (api.channel(id).await, api.channel_articles(id, 0).await) },
+    tasks::spawn_session(
+        client,
+        |api| async move { (api.channel(id).await, api.channel_articles(id, 0).await) },
         move |(channel, posts)| {
             let Some(window) = weak.upgrade() else { return };
             if state.borrow().generation != generation {
@@ -272,7 +289,7 @@ fn open_channel(
             }
             window.set_feed_loading(false);
             if let Ok(channel) = channel {
-                show_open_channel(&window, &channel, &http);
+                show_open_channel(&window, &state, &channel, &http);
                 state.borrow_mut().open_channel = Some(channel);
             }
             match posts {
@@ -321,9 +338,9 @@ pub fn toggle_channel_subscription(
 
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             if now {
                 api.channel_subscribe(id).await
             } else {
@@ -356,9 +373,9 @@ pub fn toggle_channel_mute(
 
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             if now {
                 api.channel_mute(id).await
             } else {
@@ -400,7 +417,7 @@ fn update_channel(
             change(channel);
             let channel = channel.clone();
             drop(guard);
-            show_open_channel(window, &channel, http);
+            show_open_channel(window, state, &channel, http);
         }
         return;
     }
@@ -435,7 +452,22 @@ fn channel_item(channel: &Channel) -> ChannelItem {
     }
 }
 
-fn show_open_channel(window: &MainWindow, channel: &Channel, http: &reqwest::Client) {
+/// Whether the channel page is still the one a picture was fetched for: the
+/// same channel, showing the same picture. Another channel's late answer would
+/// otherwise put its face on this one.
+fn shows_avatar_of(state: &FeedState, id: i64, avatar: &str) -> bool {
+    state
+        .open_channel
+        .as_ref()
+        .is_some_and(|c| c.id == id && c.avatar == avatar)
+}
+
+fn show_open_channel(
+    window: &MainWindow,
+    state: &Rc<RefCell<FeedState>>,
+    channel: &Channel,
+    http: &reqwest::Client,
+) {
     window.set_open_channel_item(channel_item(channel));
     window.set_feed_can_write(
         channel.is_creator
@@ -443,6 +475,9 @@ fn show_open_channel(window: &MainWindow, channel: &Channel, http: &reqwest::Cli
             || channel.is_article_suggestion_enabled,
     );
     if channel.avatar.starts_with("http") {
+        let state = Rc::clone(state);
+        let id = channel.id;
+        let avatar = channel.avatar.clone();
         let weak = window.as_weak();
         tasks::spawn(
             tasks::fetch_image(http.clone(), channel.avatar.clone()),
@@ -450,6 +485,9 @@ fn show_open_channel(window: &MainWindow, channel: &Channel, http: &reqwest::Cli
                 let (Some(window), Ok(buffer)) = (weak.upgrade(), result) else {
                     return;
                 };
+                if !shows_avatar_of(&state.borrow(), id, &avatar) {
+                    return;
+                }
                 let mut item = window.get_open_channel_item();
                 item.avatar = slint::Image::from_rgba8(buffer);
                 item.avatar_loaded = true;
@@ -528,10 +566,10 @@ pub fn toggle_pin(
     };
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
     let again = client.clone();
-    tasks::spawn(
-        async move { api.article_pin(id, now).await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.article_pin(id, now).await },
         move |result| {
             let Some(window) = weak.upgrade() else { return };
             match result {
@@ -555,27 +593,30 @@ pub fn delete_post(
     };
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(async move { api.article_delete(id).await }, move |result| {
-        if let Err(error) = result {
-            tracing::warn!(%error, id, "the post was not deleted");
-            return;
-        }
-        if weak.upgrade().is_none() {
-            return;
-        }
-        // Off the screen where it still is: by id, since rows may have moved.
-        let mut state = state.borrow_mut();
-        let Some(at) = state.articles.iter().position(|a| a.id == id) else {
-            return;
-        };
-        state.articles.remove(at);
-        if let Some(model) = &state.posts
-            && at < model.row_count()
-        {
-            model.remove(at);
-        }
-    });
+    tasks::spawn_session(
+        client,
+        |api| async move { api.article_delete(id).await },
+        move |result| {
+            if let Err(error) = result {
+                tracing::warn!(%error, id, "the post was not deleted");
+                return;
+            }
+            if weak.upgrade().is_none() {
+                return;
+            }
+            // Off the screen where it still is: by id, since rows may have moved.
+            let mut state = state.borrow_mut();
+            let Some(at) = state.articles.iter().position(|a| a.id == id) else {
+                return;
+            };
+            state.articles.remove(at);
+            if let Some(model) = &state.posts
+                && at < model.row_count()
+            {
+                model.remove(at);
+            }
+        },
+    );
 }
 
 /// The post a row of the feed stands for: its id and a title for the
@@ -649,9 +690,9 @@ pub fn toggle_subscription(
 
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             if now_subscribed {
                 api.channel_subscribe(channel_id).await
             } else {
@@ -707,11 +748,11 @@ pub fn vote_post(
 
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
+    tasks::spawn_session(
+        client,
         // The official client sends the arrow pressed either way: the service
         // takes a vote it already has as taking it back. A 0 is not sent.
-        async move { api.article_vote(article_id, cast).await },
+        |api| async move { api.article_vote(article_id, cast).await },
         move |result| {
             if weak.upgrade().is_none() {
                 return;
@@ -1003,5 +1044,30 @@ mod tests {
         assert_eq!(post.channel.as_str(), "GDA | News");
         assert!(post.can_subscribe);
         assert!(post.subscribed);
+    }
+
+    #[test]
+    fn a_picture_goes_only_to_the_channel_it_was_fetched_for() {
+        let mut state = FeedState::default();
+        assert!(!shows_avatar_of(&state, 1, "a"), "no channel is open");
+
+        state.open_channel = Some(Channel {
+            id: 1,
+            avatar: "a".into(),
+            ..Channel::default()
+        });
+        assert!(shows_avatar_of(&state, 1, "a"));
+
+        // Another channel opened while the first picture was still out.
+        state.open_channel = Some(Channel {
+            id: 2,
+            avatar: "b".into(),
+            ..Channel::default()
+        });
+        assert!(!shows_avatar_of(&state, 1, "a"));
+
+        // Back to the tab: there is no page for the picture to land on.
+        state.open_channel = None;
+        assert!(!shows_avatar_of(&state, 1, "a"));
     }
 }

@@ -36,7 +36,7 @@ pub enum Error {
     NothingToDownload,
 
     #[error("network error: {0}")]
-    Network(#[from] reqwest::Error),
+    Network(#[source] reqwest::Error),
 
     #[error("could not write {path}: {source}")]
     Write {
@@ -53,6 +53,12 @@ pub enum Error {
 
     #[error("cancelled")]
     Cancelled,
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Network(error.without_url())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -113,10 +119,16 @@ impl Download {
         let variant = stream.best().ok_or(Error::NothingToDownload)?;
         report(Progress::Preparing);
 
-        // Next to the destination rather than in a temporary directory: a
-        // half-written episode should be obvious, and on the same filesystem
-        // the final rename costs nothing.
-        let scratch = destination.with_extension("part");
+        let parent = destination
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let write_error = |source| Error::Write {
+            path: destination.to_owned(),
+            source,
+        };
+        let work = tempfile::tempdir_in(parent).map_err(write_error)?;
+        let scratch = work.path().join("episode.part");
 
         match variant.kind {
             anirust_extract::StreamKind::Hls => {
@@ -137,13 +149,11 @@ impl Download {
         }
 
         report(Progress::Remuxing);
-        self.ffmpeg.remux(&scratch, destination).await?;
-
-        // The joined segments have served their purpose; what is left is the
-        // container ffmpeg wrote.
-        if let Err(error) = tokio::fs::remove_file(&scratch).await {
-            tracing::debug!(%error, path = %scratch.display(), "could not remove the scratch file");
-        }
+        let output = work.path().join("episode.mp4");
+        self.ffmpeg.remux(&scratch, &output).await?;
+        tokio::fs::rename(output, destination)
+            .await
+            .map_err(write_error)?;
 
         report(Progress::Finished);
         Ok(())

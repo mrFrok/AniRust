@@ -19,12 +19,26 @@ use crate::{MainWindow, PersonItem, session, tasks};
 /// Whose profile is up, and the people listed on it.
 #[derive(Default)]
 pub struct PeopleState {
+    generation: u64,
     /// The profile on screen when it is not the account's own.
     viewing: Option<Profile>,
     /// The friends shown on the profile page, in order.
     friends: Vec<Profile>,
     /// Requests waiting on the account, in order.
     requests: Vec<Profile>,
+}
+
+impl PeopleState {
+    /// Marks a different profile as wanted and returns the token the answer is
+    /// checked against: an answer to an older question never lands.
+    fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
 }
 
 /// Opens someone's profile by id. The account's own id opens the account's
@@ -46,21 +60,29 @@ pub fn open(
     }
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(async move { api.profile(id).await }, move |result| {
-        let Some(window) = weak.upgrade() else { return };
-        match result {
-            Ok(profile) => {
-                window.set_profile_is_mine(false);
-                show(&window, &state, profile, http);
+    let generation = state.borrow_mut().next_generation();
+    tasks::spawn_session(
+        client,
+        |api| async move { api.profile(id).await },
+        move |result| {
+            if !state.borrow().is_current(generation) {
+                return;
             }
-            Err(error) => tracing::warn!(%error, id, "the profile could not be opened"),
-        }
-    });
+            let Some(window) = weak.upgrade() else { return };
+            match result {
+                Ok(profile) => {
+                    window.set_profile_is_mine(false);
+                    show(&window, &state, profile, http);
+                }
+                Err(error) => tracing::warn!(%error, id, "the profile could not be opened"),
+            }
+        },
+    );
 }
 
 /// Back to the account's own profile. The caller refreshes it.
 pub fn back_to_mine(window: &MainWindow, state: &Rc<RefCell<PeopleState>>) {
+    state.borrow_mut().next_generation();
     state.borrow_mut().viewing = None;
     window.set_profile_is_mine(true);
 }
@@ -105,9 +127,9 @@ pub fn load_requests(
     }
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(
-        async move { api.friend_requests_in(0).await },
+    tasks::spawn_session(
+        client,
+        |api| async move { api.friend_requests_in(0).await },
         move |result| {
             let Some(window) = weak.upgrade() else { return };
             match result {
@@ -162,10 +184,10 @@ pub fn friend_action(
     let asking = matches!(status, None | Some(FriendStatus::RequestReceived));
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
     let again = client.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             if asking {
                 api.friend_request_send(id).await.map(|_| ())
             } else {
@@ -212,10 +234,10 @@ pub fn answer_request(
 
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
     let again = client.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             if accept {
                 api.friend_request_send(id).await.map(|_| ())
             } else {
@@ -250,10 +272,10 @@ pub fn toggle_block(
     };
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
     let again = client.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        client,
+        |api| async move {
             if blocked {
                 api.unblock(id).await
             } else {
@@ -283,17 +305,20 @@ fn reload(
     };
     let weak = window.as_weak();
     let state = Rc::clone(state);
-    let api = client.clone();
-    tasks::spawn(async move { api.profile(id).await }, move |result| {
-        let Some(window) = weak.upgrade() else { return };
-        // Still that person's page? The viewer may have gone back meanwhile.
-        if state.borrow().viewing.as_ref().map(|p| p.id) != Some(id) {
-            return;
-        }
-        if let Ok(profile) = result {
-            show(&window, &state, profile, http);
-        }
-    });
+    tasks::spawn_session(
+        client,
+        |api| async move { api.profile(id).await },
+        move |result| {
+            let Some(window) = weak.upgrade() else { return };
+            // Still that person's page? The viewer may have gone back meanwhile.
+            if state.borrow().viewing.as_ref().map(|p| p.id) != Some(id) {
+                return;
+            }
+            if let Ok(profile) = result {
+                show(&window, &state, profile, http);
+            }
+        },
+    );
 }
 
 /// Rows for a list of people, with their pictures fetched as they come.
@@ -341,4 +366,21 @@ pub(crate) fn faces<'a>(
         );
     }
     model
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeopleState;
+
+    #[test]
+    fn an_answer_for_a_profile_the_viewer_has_left_is_not_shown() {
+        let mut state = PeopleState::default();
+        let first = state.next_generation();
+        assert!(state.is_current(first));
+
+        // Back to the account's own profile, or on to somebody else.
+        let second = state.next_generation();
+        assert!(!state.is_current(first));
+        assert!(state.is_current(second));
+    }
 }

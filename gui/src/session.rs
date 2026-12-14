@@ -20,7 +20,7 @@ use slint::ComponentHandle;
 use anirust_api::{Client, Profile, ProfileToken, Release, SignInError};
 use slint::{Model, VecModel};
 
-use crate::{Account, HistoryItem, MainWindow, tasks};
+use crate::{Account, AccountSettings, HistoryItem, MainWindow, PersonItem, tasks};
 
 /// What the secret store files this under.
 const SERVICE: &str = "dev.anirust.client";
@@ -80,25 +80,25 @@ pub fn restore(
     // token alone does not say.
     let weak = window.as_weak();
     let session = Rc::clone(session);
-    let api = client.clone();
-    let mine = client.clone();
-
-    tasks::spawn(async move { mine.profile(id).await }, move |profile| {
-        let Some(window) = weak.upgrade() else { return };
-        match profile {
-            Ok(profile) => {
-                session.borrow_mut().login = profile.login.clone();
-                show_profile(&window, &profile, http);
+    tasks::spawn_session(
+        client,
+        |mine| async move { mine.profile(id).await },
+        move |profile| {
+            let Some(window) = weak.upgrade() else { return };
+            match profile {
+                Ok(profile) => {
+                    session.borrow_mut().login = profile.login.clone();
+                    show_profile(&window, &profile, http);
+                }
+                Err(anirust_api::Error::Status {
+                    status: reqwest::StatusCode::UNAUTHORIZED,
+                }) => {
+                    window.invoke_sign_out();
+                }
+                Err(error) => tracing::warn!(%error, "the saved profile could not be loaded"),
             }
-            // A token the server no longer accepts is a session that has
-            // ended, whatever the store still holds.
-            Err(error) => {
-                tracing::info!(%error, "the saved session is no longer valid");
-                forget();
-                sign_out(&window, &session, &api);
-            }
-        }
-    });
+        },
+    );
 }
 
 /// Fetches the account's profile again and puts it on screen.
@@ -123,26 +123,29 @@ pub fn refresh_profile(
         session.id
     };
     let weak = window.as_weak();
-    let api = client.clone();
     let people = Rc::clone(people);
-    tasks::spawn(async move { api.profile(id).await }, move |profile| {
-        let Some(window) = weak.upgrade() else { return };
-        match profile {
-            // Only if the account's own profile is still the one wanted: the
-            // viewer may have opened someone else's while this was out.
-            Ok(profile) if window.get_profile_is_mine() => {
-                show_profile(&window, &profile, http.clone());
-                crate::people::show_friends(
-                    &window,
-                    &people,
-                    profile.friends_preview.clone(),
-                    &http,
-                );
+    tasks::spawn_session(
+        client,
+        |api| async move { api.profile(id).await },
+        move |profile| {
+            let Some(window) = weak.upgrade() else { return };
+            match profile {
+                // Only if the account's own profile is still the one wanted: the
+                // viewer may have opened someone else's while this was out.
+                Ok(profile) if window.get_profile_is_mine() => {
+                    show_profile(&window, &profile, http.clone());
+                    crate::people::show_friends(
+                        &window,
+                        &people,
+                        profile.friends_preview.clone(),
+                        &http,
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => tracing::debug!(%error, "the profile could not be refreshed"),
             }
-            Ok(_) => {}
-            Err(error) => tracing::debug!(%error, "the profile could not be refreshed"),
-        }
-    });
+        },
+    );
 }
 
 /// Takes a release out of the account's history, from the profile's list of
@@ -173,9 +176,9 @@ pub fn remove_recent(
 
     let weak = window.as_weak();
     let session = Rc::clone(session);
-    let api = (*client).clone();
-    tasks::spawn(
-        async move { api.history_delete(release_id).await },
+    tasks::spawn_session(
+        &Rc::clone(&client),
+        |api| async move { api.history_delete(release_id).await },
         move |result| {
             let Some(window) = weak.upgrade() else { return };
             if let Err(error) = &result {
@@ -206,10 +209,10 @@ pub fn sign_in(
 
     let weak = window.as_weak();
     let session = Rc::clone(session);
-    let api = (*client).clone();
-
-    tasks::spawn(
-        async move {
+    let owner = client.for_session();
+    tasks::spawn_session(
+        &owner,
+        |api| async move {
             let result = api.sign_in(&login, &password).await;
             (result, login)
         },
@@ -241,6 +244,10 @@ pub fn signed_in(
     token: &ProfileToken,
     login: String,
 ) {
+    if profile.id <= 0 || token.token.trim().is_empty() {
+        window.set_sign_in_error("start-over".into());
+        return;
+    }
     client.set_token(Some(token.token.clone()));
     // The token's own id is not the account's: the profile's is.
     let id = profile.id;
@@ -254,6 +261,7 @@ pub fn signed_in(
     let name = profile.login.clone();
 
     show_profile(window, &profile, http);
+    window.set_sign_in_busy(false);
     window.set_signed_in(true);
     crate::notifications::refresh_count(window, client);
     window.set_show_sign_in(false);
@@ -272,12 +280,29 @@ pub fn sign_out(window: &MainWindow, session: &Rc<RefCell<Session>>, client: &Cl
 
     *session.borrow_mut() = Session::default();
     window.set_signed_in(false);
+    window.set_sign_in_busy(false);
     window.set_account_name("".into());
     window.set_account(Account::default());
     window.set_avatar_loaded(false);
     window.set_recent(slint::ModelRc::new(VecModel::<HistoryItem>::default()));
     window.set_unseen(0);
     window.set_notifications_open(false);
+    // What the account's own screens were left holding: another account's
+    // settings, people and half-done changes must not meet the next one.
+    window.set_account_settings(AccountSettings::default());
+    window.set_friend_requests(slint::ModelRc::new(VecModel::<PersonItem>::default()));
+    window.set_settings_busy(false);
+    window.set_settings_loading(false);
+    window.set_settings_open(false);
+    window.set_settings_login_suggestions(Default::default());
+    window.set_email_code_pending(false);
+    window.set_profile_is_mine(true);
+    window.set_profile_friends(Default::default());
+    window.set_notify_switches(Default::default());
+    window.set_notification_items(Default::default());
+    window.set_notifications_loading(false);
+    window.set_notifications_has_more(false);
+    window.set_notification_kind(0);
 }
 
 /// Loads what the account watched lately, for the profile screen.
@@ -297,55 +322,55 @@ pub fn load_recent(
 
     let weak = window.as_weak();
     let session = Rc::clone(session);
-    // The client itself rather than the handle to it: an `Rc` cannot cross to
-    // the worker thread, and a `Client` is a cheap clone by design.
-    let api = (*client).clone();
+    tasks::spawn_session(
+        &client,
+        |api| async move { api.history(0).await },
+        move |page| {
+            let Some(window) = weak.upgrade() else { return };
+            let Ok(page) = page else {
+                tracing::debug!("the history could not be loaded");
+                return;
+            };
 
-    tasks::spawn(async move { api.history(0).await }, move |page| {
-        let Some(window) = weak.upgrade() else { return };
-        let Ok(page) = page else {
-            tracing::debug!("the history could not be loaded");
-            return;
-        };
+            let releases: Vec<Release> = page.content.into_iter().take(RECENT).collect();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs() as i64);
 
-        let releases: Vec<Release> = page.content.into_iter().take(RECENT).collect();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs() as i64);
+            let items: Vec<HistoryItem> = releases
+                .iter()
+                .map(|release| HistoryItem {
+                    title: release.title().into(),
+                    episode: release
+                        .last_view_episode
+                        .as_ref()
+                        .map_or(0, |episode| episode.position),
+                    poster: slint::Image::default(),
+                    poster_loaded: false,
+                    minutes_ago: minutes_since(release.last_view_timestamp, now),
+                })
+                .collect();
 
-        let items: Vec<HistoryItem> = releases
-            .iter()
-            .map(|release| HistoryItem {
-                title: release.title().into(),
-                episode: release
-                    .last_view_episode
-                    .as_ref()
-                    .map_or(0, |episode| episode.position),
-                poster: slint::Image::default(),
-                poster_loaded: false,
-                minutes_ago: minutes_since(release.last_view_timestamp, now),
-            })
-            .collect();
+            let model = Rc::new(VecModel::from(items));
+            window.set_recent(slint::ModelRc::from(Rc::clone(&model)));
 
-        let model = Rc::new(VecModel::from(items));
-        window.set_recent(slint::ModelRc::from(Rc::clone(&model)));
+            let posters: Vec<String> = releases.iter().map(Release::poster_url).collect();
+            session.borrow_mut().recent = releases;
 
-        let posters: Vec<String> = releases.iter().map(Release::poster_url).collect();
-        session.borrow_mut().recent = releases;
-
-        for (index, url) in posters.into_iter().enumerate() {
-            let model = Rc::clone(&model);
-            tasks::spawn(tasks::fetch_image(http.clone(), url), move |result| {
-                let Ok(buffer) = result else { return };
-                let Some(mut item) = model.row_data(index) else {
-                    return;
-                };
-                item.poster = slint::Image::from_rgba8(buffer);
-                item.poster_loaded = true;
-                model.set_row_data(index, item);
-            });
-        }
-    });
+            for (index, url) in posters.into_iter().enumerate() {
+                let model = Rc::clone(&model);
+                tasks::spawn(tasks::fetch_image(http.clone(), url), move |result| {
+                    let Ok(buffer) = result else { return };
+                    let Some(mut item) = model.row_data(index) else {
+                        return;
+                    };
+                    item.poster = slint::Image::from_rgba8(buffer);
+                    item.poster_loaded = true;
+                    model.set_row_data(index, item);
+                });
+            }
+        },
+    );
 }
 
 /// How long ago something happened, in minutes, never negative.
@@ -413,10 +438,23 @@ pub(crate) fn show_account(window: &MainWindow, profile: &Profile, http: reqwest
         tracing::warn!(%avatar, "the avatar is not a URL; the picture cannot be fetched");
         return;
     }
-    tasks::fetch_into(window, http, avatar, |window, image| {
+    // The page may show somebody else, or nobody, by the time the picture is
+    // back: a late answer would put this person's face on the next page.
+    let login = profile.login.clone();
+    tasks::fetch_into(window, http, avatar, move |window, image| {
+        if !same_page(window.get_account().login.as_str(), &login) {
+            return;
+        }
         window.set_avatar(image);
         window.set_avatar_loaded(true);
     });
+}
+
+/// Whether a picture that has just arrived still belongs on the page: the name
+/// shown there is the one it was fetched for. A page whose name the server left
+/// out has nothing to compare, and takes the picture it asked for.
+fn same_page(shown: &str, wanted: &str) -> bool {
+    wanted.is_empty() || shown == wanted
 }
 
 /// How many days of viewing the chart shows: the official client shows a
@@ -538,13 +576,19 @@ fn stored_session() -> Option<(i64, String)> {
         return None;
     };
     let (id, token) = current.split_once(':')?;
-    Some((id.parse().ok()?, token.to_owned()))
+    let id = id.parse().ok()?;
+    (id > 0 && !token.trim().is_empty()).then(|| (id, token.to_owned()))
 }
 
 /// Marks a saved session as holding the account's id.
 const SESSION_FORMAT: &str = "2:";
 
 pub(crate) fn remember(id: i64, token: &str) {
+    // A token without an account, or a blank one, is not a session: written to
+    // the store it would outlive the run that wrote it and restore as nobody.
+    if id <= 0 || token.trim().is_empty() {
+        return;
+    }
     let Some(entry) = entry() else { return };
     if let Err(error) = entry.set_password(&format!("{SESSION_FORMAT}{id}:{token}")) {
         tracing::warn!(%error, "could not save the session; it ends with this run");
@@ -628,5 +672,15 @@ mod tests {
     fn a_count_too_large_for_the_interface_stops_at_the_top() {
         assert_eq!(count(12), 12);
         assert_eq!(count(i64::from(i32::MAX) + 1), i32::MAX);
+    }
+
+    #[test]
+    fn a_picture_that_arrives_late_goes_to_the_page_it_was_fetched_for() {
+        assert!(same_page("someone", "someone"));
+        // The viewer opened somebody else, or signed out with nobody left.
+        assert!(!same_page("next", "someone"));
+        assert!(!same_page("", "someone"));
+        // Nothing to compare against: the page takes the picture it asked for.
+        assert!(same_page("", ""));
     }
 }

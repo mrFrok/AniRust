@@ -37,7 +37,7 @@ jobs:
     steps:
       - name: Tools
         run: pacman -Syu --noconfirm --needed git curl jq github-cli ruby check-jsonschema
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Generate checksummed packages
@@ -58,7 +58,7 @@ jobs:
         run: |
           latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           if [ "$latest" = "$RELEASE_TAG" ]; then echo 'is_latest=true' >> "$GITHUB_OUTPUT"; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: distribution-${{ inputs.release_tag }}
           path: distribution/
@@ -71,7 +71,7 @@ jobs:
     if: vars.PUBLISH_AUR == 'true' && needs.prepare.outputs.is_latest == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: distribution-${{ inputs.release_tag }}
           path: distribution
@@ -105,11 +105,11 @@ jobs:
     if: vars.PUBLISH_HOMEBREW == 'true' && needs.prepare.outputs.is_latest == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: distribution-${{ inputs.release_tag }}
           path: distribution
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: mrFrok/homebrew-anirust
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
@@ -135,7 +135,7 @@ jobs:
     if: vars.PUBLISH_WINGET == 'true' && needs.prepare.outputs.is_latest == 'true'
     runs-on: windows-2025
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: distribution-${{ inputs.release_tag }}
           path: distribution

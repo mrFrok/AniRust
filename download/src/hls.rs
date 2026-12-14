@@ -30,9 +30,9 @@ pub(crate) async fn fetch(
     parallel: usize,
     report: &mut impl FnMut(Progress),
 ) -> Result<()> {
-    let (manifest_url, segments) = resolve_segments(http, url, headers).await?;
+    let (_, segments) = resolve_segments(http, url, headers).await?;
     if segments.is_empty() {
-        return Err(Error::Manifest(format!("no segments in {manifest_url}")));
+        return Err(Error::Manifest("no segments".into()));
     }
 
     let total = segments.len() as u64;
@@ -81,13 +81,18 @@ async fn fetch_segment(
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    Ok(request
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?
-        .to_vec())
+    bounded_body(request.send().await?.error_for_status()?, 64 * 1024 * 1024).await
+}
+
+async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - bytes.len() {
+            return Err(Error::Manifest("HLS response exceeds size limit".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Follows master manifests down to a media playlist and returns its segments,
@@ -100,13 +105,11 @@ async fn resolve_segments(
     let mut current = url.to_owned();
 
     for _ in 0..MAX_REDIRECTS {
-        let body = fetch_text(http, &current, headers).await?;
-        let base = url::Url::parse(&current)
-            .map_err(|error| Error::Manifest(format!("{current}: {error}")))?;
+        let (base, body) = fetch_text(http, &current, headers).await?;
 
         let entries = uris(&body, &base);
         if entries.is_empty() {
-            return Err(Error::Manifest(format!("nothing listed in {current}")));
+            return Err(Error::Manifest("empty playlist".into()));
         }
 
         // A master manifest lists renditions rather than segments. The highest
@@ -116,7 +119,7 @@ async fn resolve_segments(
             current = entries
                 .into_iter()
                 .next_back()
-                .ok_or_else(|| Error::Manifest(format!("no rendition in {current}")))?;
+                .ok_or_else(|| Error::Manifest("no rendition".into()))?;
             continue;
         }
 
@@ -124,24 +127,29 @@ async fn resolve_segments(
         // to come first or the rest is undecodable.
         let mut segments = init_segment(&body, &base).into_iter().collect::<Vec<_>>();
         segments.extend(entries);
-        return Ok((current, segments));
+        return Ok((base.into(), segments));
     }
 
-    Err(Error::Manifest(format!(
-        "{url} kept pointing at another manifest"
-    )))
+    Err(Error::Manifest("too many nested playlists".into()))
 }
 
 async fn fetch_text(
     http: &reqwest::Client,
     url: &str,
     headers: &BTreeMap<String, String>,
-) -> Result<String> {
+) -> Result<(url::Url, String)> {
     let mut request = http.get(url);
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    Ok(request.send().await?.error_for_status()?.text().await?)
+    let response = request.send().await?.error_for_status()?;
+    let base = response.url().clone();
+    let bytes = bounded_body(response, 4 * 1024 * 1024).await?;
+    let body = String::from_utf8(bytes).map_err(|_| Error::Manifest("invalid UTF-8".into()))?;
+    if body.lines().take(50_001).count() > 50_000 {
+        return Err(Error::Manifest("playlist has too many lines".into()));
+    }
+    Ok((base, body))
 }
 
 /// Every URI line in a manifest, resolved against it.
@@ -178,6 +186,35 @@ fn attribute(line: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn redirected_playlist_uses_its_final_directory_for_all_segments() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        Mock::given(path("/start"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/cdn/list.m3u8"))
+            .mount(&server)
+            .await;
+        Mock::given(path("/cdn/list.m3u8"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\na.m4s\n"),
+            )
+            .mount(&server)
+            .await;
+        let root = server.uri();
+        let (_, segments) = resolve_segments(
+            &reqwest::Client::new(),
+            &format!("{root}/start"),
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            segments,
+            [format!("{root}/cdn/init.mp4"), format!("{root}/cdn/a.m4s")]
+        );
+    }
 
     fn base() -> url::Url {
         url::Url::parse("https://cdn.example/a/b/index.m3u8").unwrap()

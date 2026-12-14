@@ -27,7 +27,16 @@ cd "$root"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 
 libmpv=${LIBMPV:-$root/target/libmpv/libmpv.so.2}
-[ -f "$libmpv" ] || OUT_DIR="$(dirname "$libmpv")" packaging/linux/build-libmpv.sh
+mpv_licenses=$(dirname "$libmpv")/mpv-licenses
+if [ ! -f "$libmpv" ] || { [ -z "${LIBMPV:-}" ] && [ ! -d "$mpv_licenses" ]; }; then
+    OUT_DIR="$(dirname "$libmpv")" packaging/linux/build-libmpv.sh
+fi
+for file in Copyright LICENSE.GPL LICENSE.LGPL; do
+    [ -s "$mpv_licenses/$file" ] || {
+        echo "No mpv licences beside $libmpv. Build it with build-libmpv.sh, or provide $mpv_licenses/$file." >&2
+        exit 1
+    }
+done
 
 rife=${RIFE_DIR:-$root/target/rife-linux}
 [ -f "$rife/librife.so" ] || packaging/fetch-rife.sh linux "$rife"
@@ -49,11 +58,14 @@ cp target/release/anirust target/release/anirust-cli "$stage/bin/"
 install -m755 packaging/linux/launcher.sh "$stage/anirust"
 install -m755 packaging/linux/launcher.sh "$stage/anirust-cli"
 cp "$libmpv" "$stage/lib/libmpv.so.2"
-cp -r "$rife" "$stage/rife"
+cp -R "$rife" "$stage/rife"
 mkdir -p "$stage/mlrt"
-cp -r "$mlrt/vsmlrt.py" "$mlrt/models" "$mlrt"/LICENSE-* "$stage/mlrt/"
+cp -R "$mlrt/vsmlrt.py" "$mlrt/models" "$mlrt"/LICENSE-* "$stage/mlrt/"
 cp "$mlrt"/lib*.so "$stage/mlrt/"
 cp packaging/icons/anirust.svg README.md README.ru.md LICENSE "$stage/"
+sh packaging/notices.sh "$stage/licenses"
+install -Dm644 -t "$stage/licenses/mpv" \
+    "$mpv_licenses/Copyright" "$mpv_licenses/LICENSE.GPL" "$mpv_licenses/LICENSE.LGPL"
 
 tar -C "$stage/.." -czf "$root/dist/$name.tar.gz" "$name"
 echo "dist/$name.tar.gz"

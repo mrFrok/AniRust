@@ -189,7 +189,7 @@ impl TorrentService {
         if let Some(prowlarr) = config.prowlarr.clone()
             && !prowlarr.api_key.trim().is_empty()
         {
-            indexers.push(Arc::new(Prowlarr::new(http.clone(), prowlarr)));
+            indexers.push(Arc::new(Prowlarr::new(prowlarr)));
         }
         Self::with_indexers(http, config, indexers)
     }
@@ -337,6 +337,7 @@ impl TorrentService {
         failures: &[IndexerFailure],
     ) {
         if let Ok(mut cache) = self.search_cache.lock() {
+            make_room(&mut cache, key, SEARCH_TTL, |item| item.at);
             cache.insert(
                 key.to_owned(),
                 RawCached {
@@ -606,6 +607,7 @@ impl TorrentService {
 
     fn remember(&self, key: &str, prepared: Option<Prepared>) {
         if let Ok(mut cache) = self.cache.lock() {
+            make_room(&mut cache, key, CACHE_TTL, |item| item.at);
             cache.insert(
                 key.to_owned(),
                 Cached {
@@ -614,6 +616,24 @@ impl TorrentService {
                 },
             );
         }
+    }
+}
+
+fn make_room<T>(
+    cache: &mut HashMap<String, T>,
+    key: &str,
+    ttl: Duration,
+    timestamp: impl Fn(&T) -> Instant,
+) {
+    cache.retain(|_, item| timestamp(item).elapsed() < ttl);
+    if cache.len() >= 64
+        && !cache.contains_key(key)
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, item)| timestamp(item))
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
     }
 }
 
@@ -906,6 +926,21 @@ fn is_extra(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_drops_expired_then_oldest_and_keeps_replacements() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let mut cache: HashMap<_, _> = (0..64).map(|i| (i.to_string(), now)).collect();
+        cache.insert("0".into(), now - Duration::from_secs(1));
+        cache.insert("expired".into(), now - ttl);
+        make_room(&mut cache, "1", ttl, |t| *t);
+        assert!(!cache.contains_key("expired"));
+        assert_eq!(cache.len(), 64);
+        make_room(&mut cache, "new", ttl, |t| *t);
+        assert!(!cache.contains_key("0"));
+        assert_eq!(cache.len(), 63);
+    }
     use crate::query::{SubtitleLanguage, Voice};
     use crate::types::EpisodeRange;
 

@@ -79,14 +79,37 @@ impl<'player> Renderer<'player> {
     /// `get_proc_address` resolves GL entry points by name; it is whatever the
     /// windowing layer provides (`eglGetProcAddress`, `glXGetProcAddress`, or
     /// the toolkit's own wrapper). `gl_context` is handed back to that
-    /// function untouched.
+    /// function untouched, and both are stored in the render context, so mpv
+    /// may resolve entry points for as long as the renderer lives.
     ///
-    /// # Safety contract
+    /// This is a raw pointer API in everything but spelling: a context, a
+    /// resolver and a native display are exactly the things the type system
+    /// cannot check for validity, and mpv takes pointers, not references. The
+    /// obligation is therefore the caller's, and it is the whole reason this
+    /// function is `unsafe`.
     ///
-    /// The GL context must be current on the calling thread, and must stay
-    /// alive for as long as the renderer does. mpv will call
-    /// `get_proc_address` during construction.
-    pub fn new<C: 'static>(
+    /// # Safety
+    ///
+    /// The caller must guarantee all of:
+    ///
+    /// * the GL context `gl_context` belongs to is current on the calling
+    ///   thread, and is current on whichever thread calls [`Self::render`]
+    ///   and [`Self::report_swap`];
+    /// * that context stays alive for at least as long as the returned
+    ///   renderer: mpv creates GL objects in it and releases them when the
+    ///   renderer is dropped, which needs the context to still exist;
+    /// * `get_proc_address` resolves names to entry points of *that* context —
+    ///   a loader for another context, another client API or another
+    ///   windowing system hands mpv addresses that are invalid here;
+    /// * a [`NativeDisplay`] passed in names a live handle of the stated kind,
+    ///   from the windowing system this context was made with, and that
+    ///   handle outlives the renderer.
+    ///
+    /// Violating any of these is undefined behaviour inside mpv or the GL
+    /// driver, not an error this function can report. The returned renderer
+    /// borrows `player`, so it can never outlive the mpv instance it belongs
+    /// to.
+    pub unsafe fn new<C: 'static>(
         player: &'player Player,
         gl_context: C,
         get_proc_address: fn(&C, &str) -> *mut c_void,
@@ -174,8 +197,14 @@ impl<'player> Renderer<'player> {
 }
 
 /// The windowing system's display, which hardware decoding on Linux needs
-/// to hand frames to OpenGL. The pointer must outlive the renderer; a
-/// toolkit's display lives as long as the program.
+/// to hand frames to OpenGL.
+///
+/// These are raw handles: constructing one is safe, but the pointer is only
+/// meaningful to the renderer it is given to. See [`Renderer::new`] for what
+/// the caller must guarantee — the handle has to be live, of the stated kind,
+/// from the windowing system the GL context was made with, and it has to
+/// outlive the renderer. A toolkit's display, which lives as long as the
+/// program, is the intended source.
 #[derive(Debug, Clone, Copy)]
 pub enum NativeDisplay {
     None,
@@ -187,13 +216,21 @@ pub enum NativeDisplay {
 
 impl Player {
     /// Convenience wrapper over [`Renderer::new`].
-    pub fn renderer<C: 'static>(
+    ///
+    /// # Safety
+    ///
+    /// Everything [`Renderer::new`] requires of its caller: a current, live
+    /// GL context, a resolver agreeing with it, and a display handle that
+    /// outlives the renderer.
+    pub unsafe fn renderer<C: 'static>(
         &self,
         gl_context: C,
         get_proc_address: fn(&C, &str) -> *mut c_void,
         display: NativeDisplay,
     ) -> Result<Renderer<'_>> {
-        Renderer::new(self, gl_context, get_proc_address, display)
+        // SAFETY: the caller's contract is this function's contract; it is
+        // passed through unchanged.
+        unsafe { Renderer::new(self, gl_context, get_proc_address, display) }
     }
 }
 

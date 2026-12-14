@@ -825,7 +825,11 @@ async fn resolve_episode(episode: &anirust_api::Episode, lang: Lang) -> Result<R
     };
     eprintln!(
         "{}",
-        lang.episode_line(episode.position, &episode.url, &kind)
+        lang.episode_line(
+            episode.position,
+            &anirust_extract::host_of(&episode.url).unwrap_or_default(),
+            &kind
+        )
     );
 
     let registry = Registry::new(reqwest::Client::new());
@@ -842,7 +846,7 @@ async fn resolve_episode(episode: &anirust_api::Episode, lang: Lang) -> Result<R
     Ok(ResolvedStream {
         variants: vec![StreamVariant {
             height: episode.quality.max(0) as u32,
-            url: episode.url.clone(),
+            url: anirust_extract::media_url(&episode.url)?,
             kind: StreamKind::classify(None, &episode.url),
         }],
         ..Default::default()

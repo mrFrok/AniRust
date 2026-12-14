@@ -54,6 +54,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("channel/subscribe/{channel_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -66,6 +67,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("channel/unsubscribe/{channel_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;

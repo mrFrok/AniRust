@@ -34,25 +34,37 @@ impl Default for ProwlarrConfig {
 }
 
 pub struct Prowlarr {
-    http: reqwest::Client,
+    http: std::sync::OnceLock<reqwest::Client>,
     base: String,
     api_key: String,
 }
 
 impl Prowlarr {
     #[must_use]
-    pub fn new(http: reqwest::Client, config: ProwlarrConfig) -> Self {
+    pub fn new(config: ProwlarrConfig) -> Self {
         Self {
-            http,
+            http: std::sync::OnceLock::new(),
             base: config.base_url.trim_end_matches('/').to_owned(),
             api_key: config.api_key,
         }
     }
 
+    // The shared tracker client follows redirects; never attach a key to it.
+    fn http(&self) -> Result<&reqwest::Client> {
+        if let Some(http) = self.http.get() {
+            return Ok(http);
+        }
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
+        Ok(self.http.get_or_init(|| http))
+    }
+
     async fn search_one(&self, query: &str) -> Result<Vec<SearchResult>> {
         let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
         let response = self
-            .http
+            .http()?
             .get(format!(
                 "{}/api/v1/search?query={encoded}&type=search",
                 self.base
@@ -64,7 +76,7 @@ impl Prowlarr {
             .await?;
 
         match response.status() {
-            status if status.is_success() => Ok(response.json().await?),
+            status if status.is_success() => super::json(response).await,
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
                 Err(Error::Blocked {
                     tracker: "Prowlarr",
@@ -87,7 +99,7 @@ impl Indexer for Prowlarr {
 
     async fn check(&self) -> Result<()> {
         let response = self
-            .http
+            .http()?
             .get(format!("{}/api/v1/system/status", self.base))
             .header("X-Api-Key", &self.api_key)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
@@ -226,6 +238,28 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
+    async fn status_and_search_do_not_forward_the_api_key() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&other)
+            .await;
+        Mock::given(header("X-Api-Key", "fixture"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", other.uri()))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let indexer = Prowlarr::new(ProwlarrConfig {
+            base_url: server.uri(),
+            api_key: "fixture".into(),
+        });
+        assert!(indexer.check().await.is_err());
+        assert!(indexer.search_one("title").await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_prowlarr_result_keeps_its_indexer_and_magnet() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -250,13 +284,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let prowlarr = Prowlarr::new(
-            reqwest::Client::new(),
-            ProwlarrConfig {
-                base_url: server.uri(),
-                api_key: "secret".to_owned(),
-            },
-        );
+        let prowlarr = Prowlarr::new(ProwlarrConfig {
+            base_url: server.uri(),
+            api_key: "secret".to_owned(),
+        });
         let query = SearchQuery::new(
             ["High School DxD"],
             1,
@@ -293,13 +324,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let prowlarr = Prowlarr::new(
-            reqwest::Client::new(),
-            ProwlarrConfig {
-                base_url: server.uri(),
-                api_key: "secret".to_owned(),
-            },
-        );
+        let prowlarr = Prowlarr::new(ProwlarrConfig {
+            base_url: server.uri(),
+            api_key: "secret".to_owned(),
+        });
         let candidates = prowlarr
             .search(&SearchQuery::new(
                 ["Show"],

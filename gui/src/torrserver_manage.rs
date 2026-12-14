@@ -210,7 +210,12 @@ pub async fn ensure(
         .and_then(reqwest::Response::error_for_status)
         .map_err(|error| format!("could not download TorrServer: {error}"))?;
     let total = response.content_length();
-    let partial = directory.join("torrserver.partial");
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    if total.is_some_and(|size| size > LIMIT) {
+        return Err("TorrServer download exceeds size limit".into());
+    }
+    let staging = tempfile::tempdir_in(&directory).map_err(|error| error.to_string())?;
+    let partial = staging.path().join(binary_name());
     let mut file = tokio::fs::File::create(&partial)
         .await
         .map_err(|error| format!("could not write TorrServer: {error}"))?;
@@ -219,6 +224,9 @@ pub async fn ensure(
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| format!("could not read TorrServer: {error}"))?;
+        if chunk.len() as u64 > LIMIT - done {
+            return Err("TorrServer download exceeds size limit".into());
+        }
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
             .await
             .map_err(|error| format!("could not write TorrServer: {error}"))?;
@@ -237,7 +245,6 @@ pub async fn ensure(
     let digest = hasher.finalize();
     let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     if actual != asset.sha256 {
-        let _ = tokio::fs::remove_file(&partial).await;
         return Err(format!(
             "the downloaded TorrServer does not match its checksum ({actual})"
         ));
@@ -247,22 +254,19 @@ pub async fn ensure(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("could not make TorrServer executable: {error}"))?;
     }
-    // Windows does not replace an existing file on rename, and a marker from
-    // an older release leaves the old binary in place. Remove it first; the
-    // lock above means no other AniRust is using it.
-    match tokio::fs::remove_file(&binary).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("could not replace TorrServer: {error}")),
-    }
-    tokio::fs::rename(&partial, &binary)
-        .await
-        .map_err(|error| format!("could not install TorrServer: {error}"))?;
     let marker = version_marker().ok_or("there is no place for the TorrServer version")?;
-    tokio::fs::write(&marker, VERSION)
+    let new_marker = staging.path().join("version");
+    tokio::fs::write(&new_marker, VERSION)
         .await
+        .map_err(|error| format!("could not record the TorrServer version: {error}"))?;
+    // Keep the old binary until replacement succeeds. No cancellation point
+    // between publishing the verified file and its version marker.
+    std::fs::rename(&partial, &binary)
+        .map_err(|error| format!("could not install TorrServer: {error}"))?;
+    std::fs::rename(new_marker, marker)
         .map_err(|error| format!("could not record the TorrServer version: {error}"))?;
     tracing::info!(version = VERSION, path = %binary.display(), "TorrServer fetched");
     Ok(binary)

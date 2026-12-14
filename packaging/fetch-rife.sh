@@ -9,6 +9,9 @@
 # Practical-RIFE, MIT. Both licences go along as LICENSE-*.
 
 set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/packaging/verified-fetch.sh"
+revision=c3ec6aabc07c8fa37a4f58d7fed9e2ad1fc1b13f
 
 release=${RIFE_RELEASE:-r9_mod_v33}
 repo=styler00dollar/VapourSynth-RIFE-ncnn-Vulkan
@@ -24,15 +27,15 @@ case "$platform" in
 esac
 
 mkdir -p "$dest/models"
-curl -fsSL -o "$dest/$name" "https://github.com/$repo/releases/download/$release/$asset"
-curl -fsSL -o "$dest/LICENSE-RIFE-plugin" "https://raw.githubusercontent.com/$repo/master/LICENSE"
-curl -fsSL -o "$dest/LICENSE-RIFE" "https://raw.githubusercontent.com/hzwer/Practical-RIFE/main/LICENSE"
+fetch "https://github.com/$repo/releases/download/$release/$asset" "$dest/$name"
+fetch "https://raw.githubusercontent.com/$repo/$revision/LICENSE" "$dest/LICENSE-RIFE-plugin" LICENSE-RIFE-plugin
+fetch "https://raw.githubusercontent.com/hzwer/Practical-RIFE/bbfd2ea90910789a860ea3e2b32a240cd577b75e/LICENSE" "$dest/LICENSE-RIFE" LICENSE-RIFE
 
 for model in rife-v4.6_ensembleFalse rife-v4.26_ensembleFalse; do
     mkdir -p "$dest/models/$model"
     for file in flownet.param flownet.bin; do
-        curl -fsSL -o "$dest/models/$model/$file" \
-            "https://raw.githubusercontent.com/$repo/master/models/$model/$file"
+        fetch "https://raw.githubusercontent.com/$repo/$revision/models/$model/$file" \
+            "$dest/models/$model/$file" "$model/$file"
     done
 done
 echo "$dest"

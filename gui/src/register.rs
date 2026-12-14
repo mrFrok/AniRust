@@ -114,10 +114,10 @@ fn run(cx: &Context<'_>, step: Step, code: String) {
     let pending = Rc::clone(cx.pending);
     let session = Rc::clone(cx.session);
     let client = Rc::clone(cx.client);
-    let api = (**cx.client).clone();
     let http = cx.http.clone();
-    tasks::spawn(
-        async move {
+    tasks::spawn_session(
+        cx.client,
+        |api| async move {
             match step {
                 Step::SignUp => api.sign_up(&login, &email, &password).await,
                 Step::SignUpVerify => {

@@ -14,6 +14,8 @@ app="$root/dist/AniRust.app"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
+sh "$root/packaging/notices.sh" "$app/Contents/Resources/licenses"
+cp "$root/LICENSE" "$app/Contents/Resources/licenses/LICENSE"
 cp "$root/target/release/anirust" "$app/Contents/MacOS/"
 
 # The icon: the SVG drawn at the sizes an .icns holds.

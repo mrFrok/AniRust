@@ -142,6 +142,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("profile/process/{id}"))
+                    .no_retry()
                     .with_token()
                     .json(json!({
                         "is_banned": banned,
@@ -217,6 +218,7 @@ impl Client {
         let code = self
             .send_code(
                 self.get(format!("profile/friend/request/send/{id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -239,6 +241,7 @@ impl Client {
         let code = self
             .send_code(
                 self.get(format!("profile/friend/request/remove/{id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -259,6 +262,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("profile/friend/request/hide/{id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -333,6 +337,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("profile/preference/badge/edit/{id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -345,7 +350,11 @@ impl Client {
     pub async fn badge_remove(&self) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.get("profile/preference/badge/remove").with_token())
+            .send(
+                self.get("profile/preference/badge/remove")
+                    .no_retry()
+                    .with_token(),
+            )
             .await?;
         Ok(())
     }
@@ -367,7 +376,11 @@ impl Client {
     pub async fn block(&self, id: i64) -> Result<()> {
         self.require_token()?;
         let code = self
-            .send_code(self.get(format!("profile/blocklist/add/{id}")).with_token())
+            .send_code(
+                self.get(format!("profile/blocklist/add/{id}"))
+                    .no_retry()
+                    .with_token(),
+            )
             .await?;
         match code {
             0 | 2 => Ok(()),
@@ -383,6 +396,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("profile/blocklist/remove/{id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;

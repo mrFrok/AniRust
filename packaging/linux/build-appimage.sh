@@ -21,7 +21,16 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 arch=x86_64
 
 libmpv=${LIBMPV:-$root/target/libmpv/libmpv.so.2}
-[ -f "$libmpv" ] || OUT_DIR="$(dirname "$libmpv")" packaging/linux/build-libmpv.sh
+mpv_licenses=$(dirname "$libmpv")/mpv-licenses
+if [ ! -f "$libmpv" ] || { [ -z "${LIBMPV:-}" ] && [ ! -d "$mpv_licenses" ]; }; then
+    OUT_DIR="$(dirname "$libmpv")" packaging/linux/build-libmpv.sh
+fi
+for file in Copyright LICENSE.GPL LICENSE.LGPL; do
+    [ -s "$mpv_licenses/$file" ] || {
+        echo "No mpv licences beside $libmpv. Build it with build-libmpv.sh, or provide $mpv_licenses/$file." >&2
+        exit 1
+    }
+done
 
 rife=${RIFE_DIR:-$root/target/rife-linux}
 [ -f "$rife/librife.so" ] || packaging/fetch-rife.sh linux "$rife"
@@ -49,14 +58,14 @@ ld_tag=1-alpha-20251107-1
 plugin_tag=1-alpha-20250213-1
 ld_sha=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
 plugin_sha=992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3
-if [ ! -x "$tools/linuxdeploy" ]; then
+if [ ! -f "$tools/linuxdeploy" ] || [ ! -f "$tools/linuxdeploy-plugin-appimage" ]; then
     curl -fsSLo "$tools/linuxdeploy" \
         "https://github.com/linuxdeploy/linuxdeploy/releases/download/$ld_tag/linuxdeploy-$arch.AppImage"
     curl -fsSLo "$tools/linuxdeploy-plugin-appimage" \
         "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/$plugin_tag/linuxdeploy-plugin-appimage-$arch.AppImage"
-    (cd "$tools" && printf '%s  %s\n' "$ld_sha" linuxdeploy "$plugin_sha" linuxdeploy-plugin-appimage | sha256sum -c -)
-    chmod +x "$tools/linuxdeploy" "$tools/linuxdeploy-plugin-appimage"
 fi
+(cd "$tools" && printf '%s  %s\n' "$ld_sha" linuxdeploy "$plugin_sha" linuxdeploy-plugin-appimage | sha256sum -c -)
+chmod +x "$tools/linuxdeploy" "$tools/linuxdeploy-plugin-appimage"
 PATH="$tools:$PATH"
 # Where FUSE is missing (CI runners, containers) the tools unpack themselves.
 APPIMAGE_EXTRACT_AND_RUN=1
@@ -112,8 +121,12 @@ install -m755 "$root/packaging/linux/appimage-launcher.sh" "$appdir/AppRun"
 # the player. linuxdeploy would stop on those missing libraries.
 # Where the program looks for them: ../lib/anirust from its own folder.
 mkdir -p "$appdir/usr/lib/anirust/mlrt"
-cp -r "$rife" "$appdir/usr/lib/anirust/rife"
-cp -r "$mlrt/vsmlrt.py" "$mlrt/models" "$mlrt"/LICENSE-* "$mlrt"/lib*.so "$appdir/usr/lib/anirust/mlrt/"
+cp -R "$rife" "$appdir/usr/lib/anirust/rife"
+cp -R "$mlrt/vsmlrt.py" "$mlrt/models" "$mlrt"/LICENSE-* "$mlrt"/lib*.so "$appdir/usr/lib/anirust/mlrt/"
+sh "$root/packaging/notices.sh" "$appdir/usr/share/licenses/anirust"
+cp "$root/LICENSE" "$appdir/usr/share/licenses/anirust/LICENSE"
+install -Dm644 -t "$appdir/usr/share/licenses/anirust/mpv" \
+    "$mpv_licenses/Copyright" "$mpv_licenses/LICENSE.GPL" "$mpv_licenses/LICENSE.LGPL"
 linuxdeploy-plugin-appimage --appdir "$appdir"
 
 mkdir -p "$root/dist"

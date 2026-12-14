@@ -52,7 +52,7 @@ impl Nyaa {
             .await?;
 
         match response.status() {
-            status if status.is_success() => Ok(response.text().await?),
+            status if status.is_success() => super::text(response).await,
             reqwest::StatusCode::FORBIDDEN
             | reqwest::StatusCode::SERVICE_UNAVAILABLE
             | reqwest::StatusCode::TOO_MANY_REQUESTS => Err(Error::Blocked {
@@ -86,7 +86,7 @@ impl Indexer for Nyaa {
             .await?;
         match response.status() {
             status if status.is_success() => {
-                let text = response.text().await?;
+                let text = super::text(response).await?;
                 if text.contains("<rss") {
                     Ok(())
                 } else {

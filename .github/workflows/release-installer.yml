@@ -19,9 +19,14 @@ jobs:
   refresh:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Verify the installer before signing
+        run: |
+          bash -n install.sh
+          shellcheck install.sh
+          bash tests/installer-signature.sh
       - name: Sign and replace the installer
         env:
           GH_TOKEN: ${{ github.token }}
@@ -33,7 +38,6 @@ jobs:
           latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           [[ "$RELEASE_TAG" == "v$version" && "$RELEASE_TAG" == "$latest" ]]
           test -n "$MINISIGN_SECRET_KEY"
-          bash -n install.sh
           sudo apt-get update && sudo apt-get install -y minisign
 
           temp=$(mktemp -d)

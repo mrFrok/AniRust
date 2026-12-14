@@ -1,3 +1,9 @@
 # Third-party code carried in the tree: kept out of GitHub's language stats.
 player/shaders/** linguist-vendored
 gui/material-*/** linguist-vendored
+
+# These are compared byte for byte across Windows and Linux release jobs.
+/LICENSE text eol=lf
+gui/material-*/LICENSE.md text eol=lf
+gui/ui/fonts/LICENSE-Inter.txt text eol=lf
+player/shaders/LICENSE-Anime4K text eol=lf

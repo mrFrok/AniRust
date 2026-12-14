@@ -300,6 +300,7 @@ impl Client {
         self.require_token()?;
         self.send_any_code(
             self.post("profile/deletion/request")
+                .no_retry()
                 .with_token()
                 .form([("password", password)]),
         )
@@ -309,7 +310,7 @@ impl Client {
     /// `POST profile/deletion/cancel`
     pub async fn deletion_cancel(&self) -> Result<Deletion> {
         self.require_token()?;
-        self.send_any_code(self.post("profile/deletion/cancel").with_token())
+        self.send_any_code(self.post("profile/deletion/cancel").no_retry().with_token())
             .await
     }
 
@@ -358,6 +359,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.post(format!("profile/health/enforcement/{id}/appeal"))
+                    .no_retry()
                     .with_token()
                     .json(json!({ "message": message })),
             )
@@ -396,11 +398,16 @@ impl Client {
     ) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.post(target.path()).with_token().json(json!({
-                "entity_id": entity_id,
-                "reason": reason_id,
-                "message": message,
-            })))
+            .send(
+                self.post(target.path())
+                    .no_retry()
+                    .with_token()
+                    .json(json!({
+                        "entity_id": entity_id,
+                        "reason": reason_id,
+                        "message": message,
+                    })),
+            )
             .await?;
         Ok(())
     }
@@ -476,6 +483,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("releaseVideoFavorite/add/{video_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -488,6 +496,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("releaseVideoFavorite/delete/{video_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -506,12 +515,17 @@ impl Client {
     ) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.post("video/appeal/add").with_token().json(json!({
-                "release_id": release_id,
-                "category_id": category_id,
-                "title": title,
-                "url": url,
-            })))
+            .send(
+                self.post("video/appeal/add")
+                    .no_retry()
+                    .with_token()
+                    .json(json!({
+                        "release_id": release_id,
+                        "category_id": category_id,
+                        "title": title,
+                        "url": url,
+                    })),
+            )
             .await?;
         Ok(())
     }
@@ -540,7 +554,11 @@ impl Client {
     pub async fn video_suggestion_delete(&self, id: i64) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.post(format!("video/appeal/delete/{id}")).with_token())
+            .send(
+                self.post(format!("video/appeal/delete/{id}"))
+                    .no_retry()
+                    .with_token(),
+            )
             .await?;
         Ok(())
     }
@@ -553,14 +571,19 @@ impl Client {
     pub async fn import_bookmarks(&self, from: &str, lists: &Bookmarks) -> Result<()> {
         self.require_token()?;
         let _: Ack = self
-            .send(self.post("import/bookmarks").with_token().json(json!({
-                "watching": lists.watching,
-                "plans": lists.plans,
-                "completed": lists.completed,
-                "hold_on": lists.hold_on,
-                "dropped": lists.dropped,
-                "selected_importer_name": from,
-            })))
+            .send(
+                self.post("import/bookmarks")
+                    .no_retry()
+                    .with_token()
+                    .json(json!({
+                        "watching": lists.watching,
+                        "plans": lists.plans,
+                        "completed": lists.completed,
+                        "hold_on": lists.hold_on,
+                        "dropped": lists.dropped,
+                        "selected_importer_name": from,
+                    })),
+            )
             .await?;
         Ok(())
     }

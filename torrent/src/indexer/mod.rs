@@ -23,6 +23,26 @@ pub use nyaa::Nyaa;
 pub use prowlarr::{Prowlarr, ProwlarrConfig};
 pub use rutor::Rutor;
 
+async fn body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(crate::Error::Format("indexer response too large".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn text(response: reqwest::Response) -> Result<String> {
+    Ok(String::from_utf8_lossy(&body(response).await?).into_owned())
+}
+
+async fn json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+    serde_json::from_slice(&body(response).await?).map_err(|e| crate::Error::Format(e.to_string()))
+}
+
 /// One tracker or indexer.
 #[async_trait]
 pub trait Indexer: Send + Sync {

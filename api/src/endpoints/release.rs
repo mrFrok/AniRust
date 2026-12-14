@@ -165,6 +165,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("release/vote/add/{release_id}/{vote}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;
@@ -179,6 +180,7 @@ impl Client {
         let _: Ack = self
             .send(
                 self.get(format!("release/vote/delete/{release_id}"))
+                    .no_retry()
                     .with_token(),
             )
             .await?;

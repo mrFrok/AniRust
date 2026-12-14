@@ -102,7 +102,15 @@ pub fn wire(window: &MainWindow, held: &Rc<Cell<preferences::Preferences>>, engi
                         }
                     });
                 };
-                let result = run_apart(engine, &step);
+                let Some(result) = run_apart(engine, &step) else {
+                    tracing::warn!("machine test ended without a valid result");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak.upgrade() {
+                            window.set_bench_state("offer".into());
+                        }
+                    });
+                    return;
+                };
                 tracing::info!(?result, "machine test done");
                 if let Ok(mut kept) = found.lock() {
                     *kept = result;
@@ -123,6 +131,9 @@ pub fn wire(window: &MainWindow, held: &Rc<Cell<preferences::Preferences>>, engi
         let weak = window.as_weak();
         move || {
             let Some(window) = weak.upgrade() else { return };
+            if window.get_bench_state() != "done" {
+                return;
+            }
             window.set_bench_state("".into());
             let found = found.lock().map(|kept| *kept).unwrap_or_default();
             apply(&window, found);
@@ -169,12 +180,10 @@ pub const FLAG: &str = "--machine-test";
 /// the player that used them is gone — gigabytes, for a test that runs once.
 /// The child also writes its scripts to a folder of its own, so it never
 /// touches the one an episode plays through.
-fn run_apart(engine: usize, step: &dyn Fn(i32)) -> Found {
+fn run_apart(engine: usize, step: &dyn Fn(i32)) -> Option<Found> {
     use std::io::BufRead;
 
-    let Ok(exe) = std::env::current_exe() else {
-        return Found::default();
-    };
+    let exe = std::env::current_exe().ok()?;
     let child = std::process::Command::new(exe)
         .arg(FLAG)
         .arg(engine.to_string())
@@ -189,29 +198,38 @@ fn run_apart(engine: usize, step: &dyn Fn(i32)) -> Found {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!(%error, "could not start the machine test");
-            return Found::default();
+            return None;
         }
     };
-    let mut found = Found::default();
+    let mut found = None;
     if let Some(out) = child.stdout.take() {
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
             let words: Vec<&str> = line.split_whitespace().collect();
             match words.as_slice() {
                 ["step", at] => step(at.parse().unwrap_or(0)),
                 ["found", engine, rate, neural, sharpness] => {
-                    found = Found {
-                        engine: engine.parse().unwrap_or(0),
-                        rate: rate.parse().unwrap_or(0),
-                        neural: *neural == "1",
-                        sharpness: sharpness.parse().unwrap_or(1),
-                    };
+                    found = parse_result(engine, rate, neural, sharpness);
                 }
                 _ => {}
             }
         }
     }
-    let _ = child.wait();
-    found
+    child.wait().ok()?.success().then_some(found).flatten()
+}
+
+fn parse_result(engine: &str, rate: &str, neural: &str, sharpness: &str) -> Option<Found> {
+    let found = Found {
+        engine: engine.parse().ok()?,
+        rate: rate.parse().ok()?,
+        neural: match neural {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        },
+        sharpness: sharpness.parse().ok()?,
+    };
+    (found.engine <= Backend::ALL.len() && found.rate <= 2 && (0..=2).contains(&found.sharpness))
+        .then_some(found)
 }
 
 /// The child's side: runs the test and writes the steps and the result to
@@ -433,9 +451,6 @@ pub fn auto_child_main(engine: &str) {
     // adaptive watch can lower the load from there, and the script falls back
     // to Real-ESRGAN if it is not installed.
     let choice = if esrgan_keeps_up { 1 } else { 2 };
-    if !esrgan_keeps_up {
-        let _ = measure(UpscaleNetwork::Anime);
-    }
     remember_auto_network(engine, choice);
     println!("auto {choice}");
 }
@@ -443,6 +458,15 @@ pub fn auto_child_main(engine: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_benchmark_results_are_not_recommendations() {
+        assert!(parse_result("0", "2", "1", "1").is_some());
+        assert!(parse_result("999", "2", "1", "1").is_none());
+        assert!(parse_result("0", "3", "1", "1").is_none());
+        assert!(parse_result("0", "2", "?", "1").is_none());
+        assert!(parse_result("0", "2", "1", "-1").is_none());
+    }
 
     #[test]
     fn a_discrete_card_gets_the_strongest_shaders() {

@@ -27,7 +27,7 @@ tar = "0.4"
 # TensorRT-RTX 1.5 and newer ship the runtime as .tar.zst; 1.4 and older as
 # .tar.gz, which flate2 reads.
 zstd = "0.13"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 # The light upscaling network comes out of AnimeJaNai's 7z overlay, which
 # uses BCJ2; the crate's `util` feature unpacks it.
 sevenz-rust2 = { version = "0.27", features = ["util"] }
@@ -85,6 +85,7 @@ i-slint-core = "=1.19.1"
 qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 # Signals and, on Linux, asking the kernel to take the managed TorrServer
 # down if AniRust dies without getting to stop it.
 libc = "0.2"
@@ -122,6 +123,10 @@ priority = "optional"
 depends = "$auto"
 recommends = "xdg-desktop-portal, libxkbcommon-x11-0, libxcursor1, libxi6"
 assets = [
+    ["../LICENSE", "usr/share/doc/anirust/LICENSE", "644"],
+    ["material-1.19.0/LICENSE.md", "usr/share/doc/anirust/LICENSE-Material.md", "644"],
+    ["ui/fonts/LICENSE-Inter.txt", "usr/share/doc/anirust/", "644"],
+    ["../player/shaders/LICENSE-Anime4K", "usr/share/doc/anirust/", "644"],
     ["target/release/anirust", "usr/bin/", "755"],
     ["../packaging/linux/io.github.mrfrok.AniRust.desktop", "usr/share/applications/", "644"],
     ["../packaging/linux/io.github.mrfrok.AniRust.metainfo.xml", "usr/share/metainfo/", "644"],

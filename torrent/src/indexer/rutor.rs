@@ -99,7 +99,7 @@ impl Rutor {
             .await?;
         match response.status() {
             status if status.is_success() => {
-                let html = response.text().await?;
+                let html = super::text(response).await?;
                 if looks_blocked(&html) {
                     Err(Error::Blocked {
                         tracker: "Rutor",
@@ -159,7 +159,7 @@ impl Rutor {
             .await?;
 
         match response.status() {
-            status if status.is_success() => Ok(response.text().await?),
+            status if status.is_success() => super::text(response).await,
             reqwest::StatusCode::FORBIDDEN
             | reqwest::StatusCode::SERVICE_UNAVAILABLE
             | reqwest::StatusCode::TOO_MANY_REQUESTS => Err(Error::Blocked {

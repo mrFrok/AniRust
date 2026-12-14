@@ -32,9 +32,7 @@ patch_file="$root/packaging/linux/mpv-vapoursynth-dlopen.patch"
 mkdir -p "$work" "$out"
 cd "$work"
 
-fetch() { # url file
-    curl -fsSL --retry 3 -o "$2" "$1"
-}
+. "$root/packaging/verified-fetch.sh"
 
 if [ ! -d "mpv-$mpv_version" ]; then
     fetch "https://github.com/mpv-player/mpv/archive/refs/tags/v$mpv_version.tar.gz" mpv.tar.gz
@@ -88,5 +86,6 @@ if [ ! -d build ]; then
         -Dmanpage-build=disabled -Dhtml-build=disabled -Dpdf-build=disabled
 fi
 ninja -C build
+install -Dm644 -t "$out/mpv-licenses" Copyright LICENSE.GPL LICENSE.LGPL
 cp -L build/libmpv.so.2 "$out/libmpv.so.2"
 echo "$out/libmpv.so.2"
