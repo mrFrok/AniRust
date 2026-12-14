@@ -123,7 +123,7 @@ modules:
   # loader looks: the meson modules are told lib, like the rest.
   - name: libplacebo
     post-install:
-      - install -Dm644 LICENSE /app/share/licenses/libplacebo/LICENSE
+      - install -Dm644 /run/build/libplacebo/LICENSE /app/share/licenses/libplacebo/LICENSE
     buildsystem: meson
     config-opts:
       - --libdir=lib
@@ -141,7 +141,7 @@ modules:
   # so the filter links it directly, without the Linux archive's patch.
   - name: mpv
     post-install:
-      - install -Dm644 -t /app/share/licenses/mpv Copyright LICENSE.GPL LICENSE.LGPL
+      - install -Dm644 -t /app/share/licenses/mpv /run/build/mpv/Copyright /run/build/mpv/LICENSE.GPL /run/build/mpv/LICENSE.LGPL
     buildsystem: meson
     config-opts:
       - --libdir=lib
