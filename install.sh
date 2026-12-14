@@ -454,8 +454,12 @@ lock_installation() {
 # installation's only remaining copy.
 replace_directory() {
     local fresh="$1" target="$2" backup="$2.anirust-previous"
-    [ -d "$fresh" ] && [ ! -L "$fresh" ] || err "Missing staged application"
-    [ ! -L "$target" ] && [ ! -L "$backup" ] || err "Unexpected installation symlink"
+    if [ ! -d "$fresh" ] || [ -L "$fresh" ]; then
+        err "Missing staged application"
+    fi
+    if [ -L "$target" ] || [ -L "$backup" ]; then
+        err "Unexpected installation symlink"
+    fi
     if [ -e "$backup" ]; then
         if [ -e "$target" ]; then
             # Both present means the last run finished the swap and stopped

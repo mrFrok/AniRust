@@ -7,3 +7,7 @@ gui/material-*/** linguist-vendored
 gui/material-*/LICENSE.md text eol=lf
 gui/ui/fonts/LICENSE-Inter.txt text eol=lf
 player/shaders/LICENSE-Anime4K text eol=lf
+
+# The signed update fixtures are compared byte for byte: a checkout that
+# rewrites their line endings on Windows would break the signature.
+gui/tests/fixtures/** -text
