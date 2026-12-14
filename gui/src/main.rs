@@ -90,7 +90,11 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if first.as_deref() == Some("--version") {
-        println!("AniRust {}", env!("CARGO_PKG_VERSION"));
+        // A release build is a window, not a console program: started without
+        // a redirected stdout it has no handle to print to, and a panicking
+        // `println!` there leaves the caller waiting on a broken process.
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "AniRust {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if first.as_deref() == Some(enhance::FLAG) {

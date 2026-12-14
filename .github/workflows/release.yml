@@ -395,6 +395,7 @@ jobs:
           & "$dir\ISCC.exe" /Q "/DVersion=$version" "/DSource=$PWD\stage\$env:name" packaging\windows\anirust.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
       - name: Verify the installed Windows payload
+        timeout-minutes: 6
         shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP 'anirust-check'
@@ -406,8 +407,17 @@ jobs:
             $expected = (Get-FileHash "stage\$env:name\$file").Hash
             if ((Get-FileHash "$dest\$file").Hash -ne $expected) { throw "Installed file differs: $file" }
           }
-          $p = Start-Process "$dest\anirust.exe" -ArgumentList '--version' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Application failed to start" }
+          $out = Join-Path $env:RUNNER_TEMP 'anirust-version.txt'
+          $err = Join-Path $env:RUNNER_TEMP 'anirust-version.err'
+          $p = Start-Process "$dest\anirust.exe" -ArgumentList '--version' -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          if (-not $p.WaitForExit(30000)) {
+            $p.Kill()
+            throw "anirust --version did not finish; stderr: $(Get-Content $err -Raw -ErrorAction SilentlyContinue)"
+          }
+          $version = (Get-Content $out -Raw -ErrorAction SilentlyContinue)
+          if ($p.ExitCode -ne 0 -or $version -notmatch '^AniRust \d+\.\d+\.\d+\s*$') {
+            throw "Application failed to start ($($p.ExitCode)): $version $(Get-Content $err -Raw -ErrorAction SilentlyContinue)"
+          }
           $p = Start-Process "$dest\unins000.exe" -ArgumentList $silent -Wait -PassThru
           # Inno's uninstaller hands over to a copy in %TEMP% and exits, so
           # the removal finishes after Start-Process returns.
