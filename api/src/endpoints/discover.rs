@@ -73,6 +73,17 @@ pub struct DiscoverHub {
 }
 
 impl Client {
+    /// Home announcements for this session. Actions can contain private links.
+    pub async fn config_bulletins(&self) -> Result<Value> {
+        self.send(
+            self.get("config/bulletins")
+                .query("version_code", 26122006)
+                .query("is_beta", false)
+                .with_token(),
+        )
+        .await
+    }
+
     /// The front page at once. Pass -1 for both the first time, then the
     /// pages the previous answer gave, to move on to the next set.
     ///

@@ -177,6 +177,7 @@ switched off.
 | `,` `.` | a frame back or forward |
 | Shift+P, Shift+N | previous, next episode |
 | F, T | full screen, theatre |
+| Alt+P | picture in picture (always on top where supported by the window manager) |
 | C, S | subtitles on or off, skip the opening |
 | U, I | next upscaling mode, interpolation |
 | R | repeat the episode |

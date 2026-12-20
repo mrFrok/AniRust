@@ -264,6 +264,7 @@ pub fn signed_in(
     window.set_sign_in_busy(false);
     window.set_signed_in(true);
     crate::notifications::refresh_count(window, client);
+    window.invoke_refresh_bulletins(true);
     window.set_show_sign_in(false);
     window.set_password("".into());
 
@@ -280,6 +281,7 @@ pub fn sign_out(window: &MainWindow, session: &Rc<RefCell<Session>>, client: &Cl
 
     *session.borrow_mut() = Session::default();
     window.set_signed_in(false);
+    window.invoke_refresh_bulletins(true);
     window.set_sign_in_busy(false);
     window.set_account_name("".into());
     window.set_account(Account::default());

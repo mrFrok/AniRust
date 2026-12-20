@@ -18,11 +18,42 @@ const DESKTOP_ENTRY: &str = include_str!("../../packaging/linux/io.github.mrfrok
 #[cfg(all(unix, not(target_os = "macos")))]
 const ICON: &str = include_str!("../../packaging/icons/anirust.svg");
 
+/// Keep the same video surface and decoder when moving to the floating player.
+pub fn wire_picture_in_picture(window: &crate::MainWindow) {
+    use slint::ComponentHandle;
+    let weak = window.as_weak();
+    let saved = std::cell::Cell::new(None);
+    window.on_toggle_pip(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let window = ui.window();
+        if let Some((size, maximized)) = saved.take() {
+            ui.set_pip(false);
+            window.set_size(size);
+            if maximized {
+                window.set_maximized(true);
+            }
+        } else if ui.get_playing() && !ui.get_fullscreen() {
+            saved.set(Some((window.size(), window.is_maximized())));
+            ui.set_player_sheet(Default::default());
+            ui.set_pip(true);
+            if ui.get_paused() {
+                ui.invoke_toggle_pause();
+            }
+            window.set_maximized(false);
+            // Apply the compact minimum size before asking for a smaller window.
+            let weak = weak.clone();
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                if let Some(ui) = weak.upgrade()
+                    && ui.get_pip()
+                {
+                    ui.window().set_size(slint::LogicalSize::new(512., 288.));
+                }
+            });
+        }
+    });
+}
+
 /// Tells the windowing system who this is. Must come before the window.
-///
-/// The id is held by the platform, so the platform is brought up here first —
-/// the same one Slint would choose on its own, `SLINT_BACKEND` included.
-/// Left to the window, it comes up after the id has nowhere to go.
 pub fn identify() {
     if let Err(error) = slint::BackendSelector::new().select() {
         tracing::debug!(%error, "the platform was not brought up early");

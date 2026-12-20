@@ -13,6 +13,7 @@ import { Typography } from "globals/typography.slint";
 import { PlayerPage } from "pages/player.slint";
 import { ReleasePage } from "pages/release.slint";
 import { HomePage } from "pages/home.slint";
+import { BulletinItem } from "structs.slint";
 import { SignInSheet } from "components/sign-in.slint";
 import { DownloadsPage, EnhanceDialog } from "pages/downloads.slint";
 import { ProfilePage } from "pages/profile.slint";
@@ -41,8 +42,11 @@ export component MainWindow inherits Window {
     icon: @image-url("../../packaging/icons/anirust.svg");
     preferred-width: 1280px;
     preferred-height: 760px;
-    min-width: 640px;
-    min-height: 400px;
+    in property <bool> pip;
+    callback toggle-pip();
+    always-on-top: root.pip;
+    min-width: root.pip ? 448px : 640px;
+    min-height: root.pip ? 252px : 400px;
     // Stated so the window's own size stops depending on what the release
     // screen asks for: the screen's layout reads the width it is given, and a
     // window sizing itself from that layout would be reading its own output.
@@ -77,6 +81,7 @@ export component MainWindow inherits Window {
     property <bool> wide-ui: false;
     function update-metrics() {
         root.wide-ui = root.width >= 760px;
+        Spacing.navigation-rail = root.width >= 1160px ? 196px : 88px;
         let column-width = root.width - Spacing.navigation-rail;
         let padding = root.wide-ui ? Spacing.loose : Spacing.page;
         let gap = Spacing.comfortable;
@@ -342,6 +347,7 @@ export component MainWindow inherits Window {
     in-out property <bool> runtime-prompt-upscale: false;
     changed playing => {
         if !root.playing { root.neural-prompt = false; }
+        if !root.playing && root.pip { root.toggle-pip(); }
     }
     changed neural-prompt => {
         if !root.neural-prompt && root.playing { keys.focus(); }
@@ -745,6 +751,16 @@ export component MainWindow inherits Window {
     in property <string> app-version;
     /// Opens a web page in the desktop's browser.
     callback open-link(string);
+    in property <[BulletinItem]> bulletins;
+    in property <int> bulletin-seconds: 60;
+    in-out property <string> bulletin-message;
+    callback refresh-bulletins(bool);
+    callback bulletin-action(int, int);
+    Timer {
+        running: root.screen == "home" && root.destination == 0;
+        interval: root.bulletin-seconds * 1s;
+        triggered => { root.refresh-bulletins(false); }
+    }
     callback select-appearance(int);
     callback select-language(int);
     in property <int> ui-scale-choice: 1;
@@ -948,9 +964,11 @@ export component MainWindow inherits Window {
         }
 
         if root.destination < 3: HomePage {
+            bulletins: root.destination == 0 ? root.bulletins : [];
+            bulletin-message <=> root.bulletin-message;
+            bulletin-action(i, action) => { root.bulletin-action(i, action); }
             card-width: root.home-card;
             wide: root.wide-ui;
-            feature-first: root.destination < 2;
             heading: root.destination == 0 ? Tr.nav-home
                 : root.destination == 1 ? Tr.nav-catalogue : Tr.nav-bookmarks;
             horizontal-stretch: 1;
@@ -1074,7 +1092,7 @@ export component MainWindow inherits Window {
         current-episode: root.current-episode;
         current-index: root.current-index;
         playing: root.playing;
-        theatre: root.theatre || root.screen == "local-playback";
+        theatre: root.theatre || root.pip || root.screen == "local-playback";
         signed-in: root.signed-in;
         list: root.release-list;
         favourite: root.release-favourite;
@@ -1159,7 +1177,9 @@ export component MainWindow inherits Window {
             audio-tracks: root.audio-tracks;
             audio-track: root.audio-track;
             fullscreen: root.fullscreen;
-            theatre: root.theatre;
+            theatre: root.theatre || root.pip;
+            pip: root.pip;
+            toggle-pip => { root.toggle-pip(); }
             has-skip: root.has-skip;
             has-previous: root.has-previous;
             has-next: root.has-next;
@@ -1168,7 +1188,6 @@ export component MainWindow inherits Window {
             toggle-pause => { root.toggle-pause(); }
             seek-fraction(f) => { root.seek-fraction(f); }
             set-volume(v) => { root.set-volume(v); }
-            adjust-volume(step) => { root.adjust-volume(step); }
             toggle-muted => { root.toggle-muted(); }
             seek-relative(d) => { root.seek-relative(d); }
             skip-opening(fixed) => { root.skip-opening(fixed); }
@@ -1182,7 +1201,10 @@ export component MainWindow inherits Window {
             set-decoder(v) => { root.set-decoder(v); }
             set-subtitle-track(v) => { root.set-subtitle-track(v); }
             set-audio-track(v) => { root.set-audio-track(v); }
-            toggle-fullscreen => { root.toggle-fullscreen(); }
+            toggle-fullscreen => {
+                if root.pip { root.toggle-pip(); }
+                root.toggle-fullscreen();
+            }
             toggle-interpolation => { root.toggle-interpolation(); }
             hold-speed(on) => { root.hold-speed(on); }
             step-frame(forward) => { root.step-frame(forward); }
@@ -1689,6 +1711,12 @@ export component MainWindow inherits Window {
             if (pressed == ".") { root.step-frame(true); return accept; }
 
             // ---- the screen ----
+            if (pressed == "p" && event.modifiers.alt) { root.toggle-pip(); return accept; }
+            if (root.pip && (event.text == Key.Escape || pressed == "t" || pressed == "f")) {
+                root.toggle-pip();
+                if pressed == "f" { root.toggle-fullscreen(); }
+                return accept;
+            }
             if (pressed == "f") { root.toggle-fullscreen(); return accept; }
             if (pressed == "t" && root.screen != "local-playback") { root.theatre = !root.theatre; return accept; }
             if (event.text == Key.Escape) {

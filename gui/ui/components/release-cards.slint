@@ -27,11 +27,6 @@ export component PosterCard inherits Rectangle {
             border-radius: Shape.poster;
             clip: true;
             background: MaterialPalette.surface-container-high;
-            // Lifts slightly under the pointer, which is the whole hover
-            // affordance a poster needs.
-            border-width: 1px;
-            border-color: touch.has-hover ? MaterialPalette.outline : MaterialPalette.outline-variant;
-            animate border-color { duration: Motion.standard-duration; easing: Motion.standard; }
 
             Image {
                 source: root.card.poster;
@@ -54,28 +49,6 @@ export component PosterCard inherits Rectangle {
                 y: (parent.height - self.height) / 2;
             }
 
-            // Score sits on the poster, as it does on every catalogue that has
-            // ever shown one.
-            if root.card.score != "": Rectangle {
-                x: parent.width - self.width - 10px;
-                y: 10px;
-                height: 26px;
-                width: score.preferred-width + 18px;
-                border-radius: 13px;
-                background: #000000A6;
-
-                score := Text {
-                    text: "★ " + root.card.score;
-                    color: #FFD48A;
-                    font-size: Typography.label-medium-size;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: 100%;
-                    height: 100%;
-                }
-            }
-
             if touch.has-focus: Rectangle {
                 border-radius: Shape.poster;
                 border-width: 2px;
@@ -88,7 +61,7 @@ export component PosterCard inherits Rectangle {
         // cut.
         Text {
             text: root.card.title;
-            color: MaterialPalette.on-surface;
+            color: touch.has-hover ? MaterialPalette.primary : MaterialPalette.on-surface;
             font-size: 16px;
             font-weight: 600;
             wrap: word-wrap;
@@ -98,12 +71,22 @@ export component PosterCard inherits Rectangle {
             height: 44px;
         }
 
-        Text {
-            text: root.card.subtitle;
-            color: MaterialPalette.on-surface-variant;
-            font-size: 13px;
+        HorizontalLayout {
             height: 18px;
-            overflow: elide;
+            spacing: 4px;
+            Text {
+                horizontal-stretch: 1;
+                text: root.card.subtitle;
+                color: MaterialPalette.on-surface-variant;
+                font-size: 13px;
+                overflow: elide;
+            }
+            if root.card.score != "": Text {
+                text: "★ " + root.card.score;
+                color: MaterialPalette.on-surface;
+                font-size: 13px;
+                font-weight: 500;
+            }
         }
     }
 

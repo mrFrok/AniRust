@@ -1050,11 +1050,7 @@ fn card_for(release: &Release) -> ReleaseCard {
 /// Year and episode count, joined — and gracefully short when the server sends
 /// neither, which happens on sparse search results.
 fn subtitle(release: &Release) -> String {
-    let episodes = match (release.episodes_released, release.episodes_total) {
-        (0, 0) => String::new(),
-        (released, 0) => released.to_string(),
-        (released, total) => format!("{released}/{total}"),
-    };
+    let episodes = crate::release::episode_count(release);
 
     match (release.year.as_str(), episodes.as_str()) {
         ("", "") => String::new(),

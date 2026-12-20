@@ -12,8 +12,8 @@ happens to show anime. The direction, in five lines:
   a matte dark screen while something plays.
 - **Moments.** Colour belongs to posters and stills. On a release there is one
   coral button, and it is the one that starts the episode.
-- **Signature.** The soft coral capsule behind the chosen destination, and the
-  status pill with a chevron — the same pair the phone client uses.
+- **Signature.** The active destination pairs a coral icon with a quiet neutral
+  row. Ratings line up with the year and episode count below each poster.
 
 ## Tokens
 
@@ -22,7 +22,7 @@ happens to show anime. The direction, in five lines:
 | Accent | `globals/scheme.slint` | Anixart coral `#DC3540` (a shade deeper than the phone's `#FF4B55`, so white on it clears 4.5:1) |
 | Surfaces | `globals/scheme.slint` | White page, `#F7F7F8` background, neutral steps up to `#E5E5EA` |
 | Soft washes | `globals/tint.slint` | Coral, blue, mint, amber and violet pastels, each with ink that clears 4.5:1 on its wash |
-| Radii | `globals/shape.slint` | Controls are pills; cards and posters 20px; sheets 28px |
+| Radii | `globals/shape.slint` | Actions and posters 8px; cards 16px; sheets 20px |
 | Working column | `pages/home.slint`, `main.slint` | The catalogue fills the page beside the rail and adds columns as the window grows |
 | Spacing | `globals/shape.slint` | 4px grid, page edges and section gaps 24–28px |
 | Type | `globals/typography.slint` | Inter; headings 600, body 400, labels 500 |
@@ -36,9 +36,9 @@ with different surfaces; nothing else switches.
 `components/ui-kit.slint` holds what the phone client is built from and the
 component set does not spell the same way:
 
-- `TintPill` — a pastel pill with an icon and, sometimes, a chevron.
+- `TintPill` — a compact action with an optional icon and chevron.
 - `TextTabs` — labels with a short coral underline under the chosen one.
-- `SearchField` — the round field with a magnifier; Enter searches.
+- `SearchField` — the field with a magnifier; Enter searches.
 - `RoundIconButton` — a hairline circle for an action that needs no label.
 - `Field` — a label above a rounded input, and a line of explanation below.
 - `EmptyState` — one quiet icon, a sentence, and the action that changes it.

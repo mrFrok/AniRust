@@ -66,11 +66,16 @@ export struct EpisodeItem {
     filler: bool,
 }
 
+export struct BulletinItem {
+    art: image,
+    title: string,
+    body: string,
+    actions: [string],
+    dismissible: bool,
+    recap: bool,
+}
+
 /// The account's own profile, as its screen shows it.
-///
-/// Counts rather than lists: the screen states how much is in each list and
-/// opens the list itself when one is clicked, which is the only thing a count
-/// is good for.
 export struct Account {
     login: string,
     /// The line the account writes about itself. Usually empty.

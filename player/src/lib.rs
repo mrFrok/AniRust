@@ -960,11 +960,21 @@ impl Player {
     ///
     /// The script is written fresh each time, and any note a previous one
     /// left is cleared, so [`frames::last_error`] only ever speaks of this
-    /// attempt. A failure does not stop playback: mpv drops the filter and
-    /// plays the episode as it is, which [`Self::output_fps`] shows.
+    /// attempt. If a configuration cannot be installed, or fails while
+    /// replacing a running one, the filter is removed and the decoder
+    /// restored: playback falls back to the source picture instead of being
+    /// left with a broken or stale graph.
     pub fn set_enhancement(
         &self,
         enhancement: Option<(frames::Networks<'_>, frames::Enhancement)>,
+    ) -> Result<()> {
+        self.set_enhancement_in(enhancement, frames::script_dir())
+    }
+
+    fn set_enhancement_in(
+        &self,
+        enhancement: Option<(frames::Networks<'_>, frames::Enhancement)>,
+        dir: std::path::PathBuf,
     ) -> Result<()> {
         // Upscaling alone on Vulkan has nothing to run: no filter at all.
         let enhancement = enhancement.filter(|(networks, enhancement)| {
@@ -975,14 +985,40 @@ impl Player {
             .video_filters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some((networks, enhancement)) = enhancement else {
-            self.mpv.command("vf", &["set", ""])?;
-            filters.script = None;
-            self.mpv.set_property("hwdec", filters.hwdec.as_str())?;
-            return Ok(());
+        let _ = std::fs::remove_file(dir.join("rife-error.txt"));
+        let result = if let Some((networks, enhancement)) = enhancement {
+            match self.install_enhancement(&mut filters, networks, enhancement, dir) {
+                Ok(()) => return Ok(()),
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
         };
+        // A failed replacement must also remove the previous filter.
+        filters.script = None;
+        let cleared = self.mpv.command("vf", &["set", ""]);
+        let restored = self.mpv.set_property("hwdec", filters.hwdec.as_str());
+        if let Err(error) = &cleared {
+            tracing::warn!(%error, "could not remove neural filters");
+        }
+        if let Err(error) = &restored {
+            tracing::warn!(%error, "could not restore video decoder");
+        }
+        result?;
+        cleared?;
+        restored?;
+        Ok(())
+    }
 
-        let dir = frames::script_dir();
+    /// Writes the script for `enhancement` and installs it, leaving any
+    /// cleanup of a failure to [`Self::set_enhancement`].
+    fn install_enhancement(
+        &self,
+        filters: &mut VideoFilters,
+        networks: frames::Networks<'_>,
+        enhancement: frames::Enhancement,
+        dir: std::path::PathBuf,
+    ) -> Result<()> {
         let error_file = dir.join("rife-error.txt");
         let display_fps = self.display_fps.lock().ok().and_then(|kept| *kept);
         if let frames::Networks::Mlrt(mlrt) = networks {
@@ -1022,13 +1058,7 @@ impl Player {
             "vapoursynth=file={}:buffered-frames=8:concurrent-frames=4",
             frames::mpv_quoted(&script.to_string_lossy())
         );
-        let _ = std::fs::remove_file(&error_file);
-        if let Err(error) = self.mpv.command("vf", &["set", &filter]) {
-            if enabling && let Err(error) = self.mpv.set_property("hwdec", filters.hwdec.as_str()) {
-                tracing::warn!(%error, "could not restore video decoder");
-            }
-            return Err(error.into());
-        }
+        self.mpv.command("vf", &["set", &filter])?;
         let engine = match networks {
             frames::Networks::Vulkan(_) => "vulkan",
             frames::Networks::Mlrt(mlrt) => match mlrt.backend {
@@ -1278,5 +1308,114 @@ mod tests {
         assert!(!config.interpolation);
         assert_eq!(config.upscale, UpscalePreset::OFF);
         assert_eq!(config.network_timeout_secs, DEFAULT_NETWORK_TIMEOUT_SECS);
+    }
+
+    /// The neural filters are only configured when libmpv carries the
+    /// VapourSynth filter, so a machine without it skips these checks.
+    fn enhancement_fixture() -> (frames::Enhancement, frames::RifeInstall, frames::Mlrt) {
+        let enhancement = frames::Enhancement {
+            frames: Some(frames::FrameGeneration {
+                rate: frames::TargetRate::Sixty,
+                model: frames::RifeModel::Fast,
+                max_height: 720,
+            }),
+            ..frames::Enhancement::default()
+        };
+        let install = frames::RifeInstall {
+            plugin: std::path::PathBuf::from("/nonexistent/anirust-librife.so"),
+            models: std::path::PathBuf::from("/nonexistent/rife-models"),
+        };
+        let missing_mlrt = frames::Mlrt {
+            backend: frames::Backend::TensorRt,
+            dir: std::path::PathBuf::from("/nonexistent/anirust-mlrt"),
+            runtime: std::path::PathBuf::from("/nonexistent/tensorrt-rtx"),
+        };
+        (enhancement, install, missing_mlrt)
+    }
+
+    fn filter_configured(player: &Player) -> bool {
+        player
+            .mpv()
+            .get_property::<String>("vf")
+            .is_ok_and(|vf| vf.contains("vapoursynth"))
+    }
+
+    #[test]
+    fn a_failed_enhancement_replacement_removes_the_running_filter_and_restores_hwdec() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = Player::new(&PlayerConfig {
+            hwdec: "no".into(),
+            ..PlayerConfig::headless()
+        })
+        .expect("libmpv starts");
+        let (enhancement, install, missing_mlrt) = enhancement_fixture();
+
+        if player
+            .set_enhancement_in(
+                Some((frames::Networks::Vulkan(&install), enhancement)),
+                dir.path().into(),
+            )
+            .is_err()
+        {
+            // This libmpv has no VapourSynth filter to fail over from.
+            return;
+        }
+        assert!(filter_configured(&player));
+        assert_eq!(player.mpv().get_property::<String>("hwdec").unwrap(), "no");
+
+        let error = player
+            .set_enhancement_in(
+                Some((frames::Networks::Mlrt(&missing_mlrt), enhancement)),
+                dir.path().into(),
+            )
+            .expect_err("the missing models make this enhancement fail");
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        assert!(
+            !filter_configured(&player),
+            "a failed replacement must leave no filter behind"
+        );
+        assert_eq!(player.mpv().get_property::<String>("hwdec").unwrap(), "no");
+    }
+
+    #[test]
+    fn disabling_enhancement_removes_the_filter_and_restores_hwdec() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = Player::new(&PlayerConfig {
+            hwdec: "no".into(),
+            ..PlayerConfig::headless()
+        })
+        .expect("libmpv starts");
+        let (enhancement, install, _) = enhancement_fixture();
+        if player
+            .set_enhancement_in(
+                Some((frames::Networks::Vulkan(&install), enhancement)),
+                dir.path().into(),
+            )
+            .is_err()
+        {
+            return;
+        }
+        assert!(filter_configured(&player));
+
+        player
+            .set_enhancement_in(None, dir.path().into())
+            .expect("turning filters off");
+
+        assert!(!filter_configured(&player));
+        assert_eq!(player.mpv().get_property::<String>("hwdec").unwrap(), "no");
+    }
+
+    #[test]
+    fn turning_enhancement_off_clears_a_previous_filter_note() {
+        let dir = tempfile::tempdir().expect("a temporary script folder");
+        let error_file = dir.path().join("rife-error.txt");
+        std::fs::write(&error_file, "vapoursynth.Error: boom").unwrap();
+
+        let player = Player::new(&PlayerConfig::headless()).expect("libmpv starts");
+        player
+            .set_enhancement_in(None, dir.path().into())
+            .expect("turning filters off");
+
+        assert!(!error_file.exists());
     }
 }

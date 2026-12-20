@@ -2,17 +2,11 @@
 //
 // The column of destinations down the left edge.
 //
-// The phone client puts these along the bottom, an icon over its name in a
-// single line of eleven-pixel labels. On a desktop there is room to stand the
-// same items up, so the rail is that column: the mark at the top, the
-// destinations under it, settings kept apart at the foot.
-//
-// The capsule and label mark the current destination in the selected accent.
+// Wide windows have room for the label alongside its icon.
 
 import { MaterialPalette, NavigationItem, StateLayerArea } from "@material";
 import { Spacing, Motion } from "../globals/shape.slint";
 
-/// One destination: an icon in its capsule, and the name under it.
 component RailItem inherits Rectangle {
     in property <string> text;
     in property <image> icon;
@@ -23,7 +17,8 @@ component RailItem inherits Rectangle {
     callback clicked();
 
     width: 100%;
-    height: root.compact ? 46px : 66px;
+    property <bool> expanded: Spacing.navigation-rail > 100px;
+    height: root.expanded ? 44px : root.compact ? 46px : 64px;
     background: transparent;
     forward-focus: touch;
     accessible-role: button;
@@ -31,62 +26,54 @@ component RailItem inherits Rectangle {
     accessible-item-selected: root.selected;
     accessible-action-default => { root.clicked(); }
 
-    VerticalLayout {
-        alignment: center;
-        spacing: 3px;
+    Rectangle {
+        width: parent.width - (root.expanded ? 24px : 8px);
+        height: parent.height - 4px;
+        border-radius: 8px;
+        border-width: touch.has-focus ? 2px : 0px;
+        border-color: MaterialPalette.primary;
+        background: root.selected ? MaterialPalette.surface-container
+            : touch.has-hover ? MaterialPalette.surface-container-low : transparent;
+        animate background { duration: Motion.standard-duration; easing: Motion.standard; }
 
-        Rectangle {
-            height: root.compact ? 26px : 32px;
+        Image {
+            source: root.icon;
+            colorize: root.selected ? MaterialPalette.primary : MaterialPalette.on-surface-variant;
+            width: 20px;
+            height: 20px;
+            x: root.expanded ? 12px : (parent.width - self.width) / 2;
+            y: root.expanded ? (parent.height - self.height) / 2 : root.compact ? 2px : 8px;
+        }
 
-            Rectangle {
-                width: 60px;
+        if root.show-badge: Rectangle {
+            x: parent.width - self.width - 8px;
+            y: root.expanded ? (parent.height - self.height) / 2 : 2px;
+            height: 16px;
+            width: max(16px, badge-label.preferred-width + 8px);
+            border-radius: 8px;
+            background: MaterialPalette.primary;
+
+            badge-label := Text {
+                text: root.badge;
+                color: MaterialPalette.on-primary;
+                font-size: 10px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
                 height: 100%;
-                border-radius: 16px;
-                border-width: touch.has-focus ? 2px : 0px;
-                border-color: MaterialPalette.primary;
-                background: root.selected ? MaterialPalette.secondary-container
-                    : touch.has-hover ? MaterialPalette.surface-container
-                    : transparent;
-                animate background { duration: Motion.standard-duration; easing: Motion.standard; }
-
-                Image {
-                    source: root.icon;
-                    colorize: root.selected ? MaterialPalette.on-secondary-container : MaterialPalette.on-surface-variant;
-                    width: 22px;
-                    height: 22px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
-            }
-
-            if root.show-badge: Rectangle {
-                x: (parent.width + 60px - self.width) / 2 + 6px;
-                y: -1px;
-                height: 16px;
-                width: max(16px, badge-label.preferred-width + 8px);
-                border-radius: 8px;
-                background: MaterialPalette.primary;
-
-                badge-label := Text {
-                    text: root.badge;
-                    color: MaterialPalette.on-primary;
-                    font-size: 10px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: 100%;
-                    height: 100%;
-                }
             }
         }
 
         Text {
             text: root.text;
-            color: root.selected ? MaterialPalette.primary : MaterialPalette.on-surface-variant;
-            font-size: 12px;
+            color: root.selected ? MaterialPalette.on-surface : MaterialPalette.on-surface-variant;
+            font-size: root.expanded ? 14px : 12px;
             font-weight: root.selected ? 600 : 500;
-            horizontal-alignment: center;
-            width: 100%;
+            x: root.expanded ? 44px : 0px;
+            y: root.expanded ? (parent.height - self.height) / 2 : root.compact ? 24px : 34px;
+            horizontal-alignment: root.expanded ? left : center;
+            width: parent.width - self.x - (root.expanded && root.show-badge ? 40px : 0px);
             overflow: elide;
         }
     }
@@ -114,10 +101,7 @@ export component Rail inherits Rectangle {
 
     width: Spacing.navigation-rail;
     background: MaterialPalette.surface;
-    // The rail and the page are told apart by a hairline, not by two shades
-    // of the same surface: with a white page a tonal difference disappears.
-    border-width: 1px;
-    border-color: MaterialPalette.outline-variant;
+    Rectangle { x: parent.width - 1px; width: 1px; background: MaterialPalette.outline-variant; }
 
     VerticalLayout {
         y: 0px;
@@ -126,14 +110,19 @@ export component Rail inherits Rectangle {
         Rectangle {
             height: root.bar-height;
 
-            // The mark alone, in the colour of text: the gradient tile is
-            // the launcher's icon, and in the window it would be the only
-            // loud thing in the chrome.
             Image {
                 source: @image-url("../icons/mark.svg");
                 colorize: MaterialPalette.primary;
-                width: 32px;
-                height: 32px;
+                x: root.width > 100px ? 24px : (parent.width - self.width) / 2;
+                width: 28px;
+                height: 28px;
+            }
+            if root.width > 100px: Text {
+                x: 60px;
+                text: "AniRust";
+                font-size: 20px;
+                font-weight: 600;
+                color: MaterialPalette.on-surface;
             }
         }
 
@@ -163,7 +152,6 @@ export component Rail inherits Rectangle {
             icon: root.bottom.icon;
             selected: root.current == root.items.length;
             compact: root.compact;
-            height: root.compact ? 46px : 58px;
             clicked => { root.select(root.items.length); }
         }
     }

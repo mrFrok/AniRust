@@ -21,8 +21,8 @@
 //! cargo run -p anirust-gui --example screenshot -- out.png [width height] [state]
 //! ```
 //!
-//! `state` is `home`, `home-signed-in`, `release` (default), `playing`,
-//! `theatre`, `downloads`, `downloads-enhance`, `downloads-enhance-resolution`,
+//! `state` is `home`, `home-signed-in`, `home-recap`, `release` (default), `playing`,
+//! `theatre`, `pip`, `downloads`, `downloads-enhance`, `downloads-enhance-resolution`,
 //! `downloads-enhance-fps`, `downloads-enhance-keyboard`, `downloads-enhance-mouse`, `downloads-playing`,
 //! `sign-in`, `failed`, `saved`, `loading`,
 //! `refreshing`, `empty`, `nothing`, `profile`, `profile-signed-in`,
@@ -120,6 +120,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if state.starts_with("home-signed-in") || state == "home-hover-account" {
         ui.set_signed_in(true);
         ui.set_account_name("mrfrok".into());
+    }
+    if state == "home-recap" {
+        ui.set_destination(0);
+        ui.set_tab(0);
+        ui.set_genres(Default::default());
+        ui.set_signed_in(true);
+        ui.set_bulletins(slint::ModelRc::new(slint::VecModel::from(vec![
+            BulletinItem {
+                title: "Итоги 2026 года".into(),
+                body: "Ваш год в Anixart: серии, любимые жанры и озвучки".into(),
+                actions: slint::ModelRc::new(slint::VecModel::from(vec![
+                    "Посмотреть итоги".into(),
+                ])),
+                dismissible: true,
+                recap: true,
+                art: Default::default(),
+            },
+        ])));
     }
     if state.starts_with("downloads") {
         ui.set_destination(5);
@@ -814,6 +832,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(ui.get_screen(), "local-playback");
     }
     if state == "playing"
+        || state == "pip"
         || state == "theatre"
         || state == "upscale"
         || state == "upscale-ultra"
@@ -825,7 +844,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         || state == "player-volume"
     {
         start_playing(&ui, state == "theatre");
-        if state == "playing" {
+        ui.set_pip(state == "pip");
+        if state == "playing" || state == "pip" {
             ui.set_has_video(true);
         }
     }

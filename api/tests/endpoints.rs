@@ -1296,6 +1296,14 @@ endpoint! {
 }
 
 endpoint! {
+    config_bulletins: "GET" "/config/bulletins",
+    token: true,
+    ["version_code" = "26122006"] ["is_beta" = "false"]
+    reply: json!({ "code": 0, "bulletins": [], "refresh_seconds": 60 }),
+    call: |c| c.config_bulletins(),
+}
+
+endpoint! {
     config_toggles: "GET" "/config/toggles",
     token: true,
     ["version_code" = "25100"] ["is_beta" = "false"] ["is_api_alt" = "false"]

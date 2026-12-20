@@ -37,7 +37,7 @@ export component TintPill inherits Rectangle {
     callback clicked();
 
     height: root.inner-height;
-    border-radius: Shape.full;
+    border-radius: Shape.small;
     border-width: touch.has-focus ? 2px : 0px;
     border-color: MaterialPalette.on-surface;
     forward-focus: touch;
@@ -256,10 +256,10 @@ export component SearchField inherits Rectangle {
     accessible-role: search;
 
     height: 44px;
-    border-radius: Shape.full;
+    border-radius: Shape.medium;
     background: MaterialPalette.surface-container;
-    border-width: input.has-focus ? 1.5px : 1px;
-    border-color: input.has-focus ? MaterialPalette.primary : MaterialPalette.outline;
+    border-width: 2px;
+    border-color: input.has-focus ? MaterialPalette.primary : transparent;
     animate border-color { duration: Motion.standard-duration; easing: Motion.standard; }
 
     HorizontalLayout {

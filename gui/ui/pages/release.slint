@@ -15,6 +15,7 @@ import { MaterialPalette, ActionChip, StateLayerArea } from "@material";
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing, Motion } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
+import { Scheme, Appearance } from "../globals/scheme.slint";
 import { Tint } from "../globals/tint.slint";
 import { VideoItem, PickerOption, EpisodeItem, LinkItem } from "../structs.slint";
 import { EpisodePicker, Poster, Dropdown } from "../components/release-parts.slint";
@@ -204,8 +205,8 @@ component Rating inherits HorizontalLayout {
             width: 100%;
             height: 100%;
             color: (root.hovered > 0 ? i < root.hovered : i < root.vote)
-                ? MaterialPalette.tertiary
-                : MaterialPalette.on-surface-variant;
+                ? Tint.amber-ink
+                : Tint.dark ? #C4C4C4 : #686868;
         }
 
         touch := StateLayerArea {
@@ -308,7 +309,8 @@ export component ReleasePage inherits Rectangle {
     callback toggle-pin();
     callback go-back();
 
-    background: MaterialPalette.surface;
+    background: Scheme.native-glass && Scheme.appearance == Appearance.transparent
+        ? MaterialPalette.surface.with-alpha(0.76) : MaterialPalette.surface;
 
     // Size constraints stated outright rather than derived from the children.
     //
@@ -327,7 +329,13 @@ export component ReleasePage inherits Rectangle {
     vertical-stretch: 1;
 
     /// The list of episodes beside the picture.
-    property <length> picker-width: 380px;
+    property <length> gutter: root.theatre ? 0px : root.narrow ? 16px
+        : root.playing ? 24px : max(24px, root.width * 0.04, (root.width - 2560px) / 2);
+    property <length> picker-width: clamp((root.width - 2 * root.gutter) * 0.32, 340px, root.playing ? 448px : 680px);
+    property <length> reading-width: root.width >= 1800px ? 1060px : 880px;
+    property <string> facts: root.year
+        + (root.episodes-label != "" ? (root.year != "" ? " · " : "") + Tr.episodes-released + root.episodes-label : "")
+        + (root.status != "" ? (root.year != "" || root.episodes-label != "" ? " · " : "") + root.status : "");
 
     /// Whether the episode list goes under the player instead of beside it.
     ///
@@ -350,7 +358,7 @@ export component ReleasePage inherits Rectangle {
     VerticalLayout {
         // ---- header ------------------------------------------------------
         if !root.theatre: Rectangle {
-            height: 76px;
+            height: 64px;
             background: MaterialPalette.surface;
 
             // A hairline under it, so the picture or the page below reads as
@@ -362,24 +370,34 @@ export component ReleasePage inherits Rectangle {
             }
 
             HorizontalLayout {
-                padding-left: Spacing.base;
-                padding-right: Spacing.page;
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                padding-left: root.gutter - 8px;
+                padding-right: root.gutter;
                 spacing: Spacing.small;
 
-                VerticalLayout {
+                if root.playing: VerticalLayout {
                     alignment: center;
 
                     RoundIconButton {
+                        show-outline: false;
                         icon: @image-url("../icons/back.svg");
                         tooltip: Tr.back;
                         clicked => { root.go-back(); }
                     }
                 }
 
-                // While playing, keep a compact title in the toolbar.
+                if !root.playing: QuietButton {
+                    cross-axis-self-alignment: center;
+                    icon: @image-url("../icons/back.svg");
+                    has-icon: true;
+                    text: Tr.back;
+                    clicked => { root.go-back(); }
+                }
+
                 Text {
-                    visible: root.playing;
-                    text: root.title;
+                    text: root.playing ? root.title : "";
                     color: MaterialPalette.on-surface;
                     font-size: Typography.title-medium-size;
                     font-weight: 600;
@@ -388,15 +406,11 @@ export component ReleasePage inherits Rectangle {
                     overflow: elide;
                 }
 
-                if !root.playing: Rectangle {
-                    horizontal-stretch: 1;
-                    background: transparent;
-                }
-
                 VerticalLayout {
                     alignment: center;
 
                     RoundIconButton {
+                        show-outline: false;
                         icon: root.favourite ? @image-url("../icons/heart-filled.svg") : @image-url("../icons/heart.svg");
                         tooltip: root.favourite ? Tr.remove-from-favourites : Tr.add-to-favourites;
                         active: root.favourite;
@@ -411,6 +425,7 @@ export component ReleasePage inherits Rectangle {
                     alignment: center;
 
                     RoundIconButton {
+                        show-outline: false;
                         icon: @image-url("../icons/collection-add.svg");
                         tooltip: Tr.add-to-collection;
                         clicked => {
@@ -474,9 +489,11 @@ export component ReleasePage inherits Rectangle {
             body := VerticalLayout {
                 width: page.width;
                 padding: root.theatre ? 0px : Spacing.base;
-                spacing: root.theatre ? 0px : Spacing.base;
+                padding-left: root.gutter;
+                padding-right: root.gutter;
+                spacing: root.theatre ? 0px : Spacing.comfortable;
 
-                if !root.theatre && !root.playing && root.title != "": VerticalLayout {
+                if !root.theatre && !root.playing && !root.watchable && root.title != "": VerticalLayout {
                     spacing: Spacing.tight;
                     alignment: start;
 
@@ -504,26 +521,20 @@ export component ReleasePage inherits Rectangle {
                 // nothing to play, and a black box with an empty list beside
                 // it says so worse than the release's own page does.
                 HorizontalLayout {
-                    spacing: root.theatre ? 0px : Spacing.base;
+                    spacing: root.theatre ? 0px : Spacing.comfortable;
                     visible: root.watchable || root.theatre;
                     // 16:9 of the width the picture gets, from the page's
                     // own width — a box sizing itself from its own width is
                     // a layout loop — and never taller than the view.
                     height: !self.visible ? 0px
                         : root.theatre ? page.height
-                        : root.narrow && !root.playing ? clamp(page.height * 0.42, 148px, 230px)
+                        : root.narrow && !root.playing ? clamp(page.height * 0.42, 252px, 320px)
                         : root.playing ? max(220px, min(
-                            (page.width - 2 * Spacing.base
-                                - (root.narrow ? 0px : root.picker-width + Spacing.base)) * 9 / 16,
+                            (page.width - 2 * root.gutter
+                                - (root.narrow ? 0px : root.picker-width + Spacing.comfortable)) * 9 / 16,
                             page.height - 2 * Spacing.base))
-                        // Before anything is playing this is a release page,
-                        // not an empty player: a 16:9 frame 570px tall says
-                        // "here will be video" and pushes the title, genres
-                        // and description off the first screen.
-                        : min(480px, max(220px, min(
-                            (page.width - 2 * Spacing.base
-                                - (root.narrow ? 0px : root.picker-width + Spacing.base)) * 9 / 16,
-                            page.height - 2 * Spacing.base)));
+                        : clamp((page.width - 2 * root.gutter - root.picker-width - Spacing.comfortable) * 9 / 16,
+                            344px, clamp(page.height * 0.59, 344px, 900px));
 
                 Rectangle {
                     horizontal-stretch: 1;
@@ -551,22 +562,11 @@ export component ReleasePage inherits Rectangle {
                             }
                         }
 
-                        // Before any art arrives: a picture frame rather than
-                        // a black hole that looks like a failed video.
-                        if !root.backdrop-loaded && !root.poster-loaded: Image {
-                            source: @image-url("../icons/poster.svg");
-                            colorize: #FFFFFF3D;
-                            width: 56px;
-                            height: 56px;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                        }
-
                         // A scrim under the words, so white stays white over a
                         // bright still. Neutral black, not a colour wash: the
                         // poster is the only colourful thing here.
                         Rectangle {
-                            background: @linear-gradient(180deg, #0000009E 0%, #000000C2 45%, #000000F2 100%);
+                            background: @linear-gradient(180deg, #10101422 0%, #101014A8 48%, #101014F5 100%);
                         }
 
                         HorizontalLayout {
@@ -574,24 +574,22 @@ export component ReleasePage inherits Rectangle {
                             y: 0px;
                             width: 100%;
                             height: 100%;
-                            padding: 28px;
-                            spacing: 24px;
+                            padding: root.narrow ? 20px : 24px;
+                            spacing: 20px;
 
                             // The poster sits on the same baseline as the
                             // words beside it, which is what makes the two
                             // read as one block rather than as a picture
                             // parked in a corner.
-                             if self.width >= 640px && self.height > 280px: VerticalLayout {
+                            if self.width >= 480px && root.poster-loaded: VerticalLayout {
                                 alignment: end;
                                 vertical-stretch: 1;
 
                                 Poster {
-                                    width: 168px;
-                                    height: 252px;
+                                    width: clamp(parent.height * 0.44, 104px, 260px);
+                                    height: self.width * 1.5;
                                     source: root.poster;
                                     loaded: root.poster-loaded;
-                                    drop-shadow-blur: 28px;
-                                    drop-shadow-color: #00000080;
                                 }
                             }
 
@@ -600,6 +598,22 @@ export component ReleasePage inherits Rectangle {
                                 vertical-stretch: 1;
                                 alignment: end;
                                 spacing: 8px;
+
+                                Text {
+                                    text: root.title;
+                                    color: #FFFFFF;
+                                    font-size: root.narrow ? 24px : root.width >= 1440px ? 36px : 28px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    max-lines: 2;
+                                    overflow: elide;
+                                }
+                                if root.original-title != "" && root.original-title != root.title: Text {
+                                    text: root.original-title;
+                                    color: #FFFFFFCC;
+                                    font-size: 14px;
+                                    overflow: elide;
+                                }
 
                                 HorizontalLayout {
                                     spacing: 10px;
@@ -613,9 +627,7 @@ export component ReleasePage inherits Rectangle {
                                     }
 
                                     Text {
-                                        text: root.year
-                                            + (root.episodes-label != "" ? " · " + root.episodes-label : "")
-                                            + (root.status != "" ? " · " + root.status : "");
+                                        text: root.facts;
                                         color: #FFFFFFC7;
                                         font-size: Typography.body-medium-size;
                                         vertical-alignment: center;
@@ -712,8 +724,8 @@ export component ReleasePage inherits Rectangle {
                 // A word from the service's own team about this release —
                 // that a film retells a series, that an order matters.
                 if !root.theatre && root.note != "": Rectangle {
-                    border-radius: Shape.large;
-                    background: Tint.coral-bg;
+                    border-radius: Shape.small;
+                    background: MaterialPalette.surface-container-low;
                     height: note-text.preferred-height + 2 * Spacing.base;
 
                     note-text := Text {
@@ -721,7 +733,7 @@ export component ReleasePage inherits Rectangle {
                         width: parent.width - 2 * Spacing.base;
                         y: Spacing.base;
                         text: root.note;
-                        color: Tint.coral-ink;
+                        color: MaterialPalette.on-surface;
                         font-size: Typography.body-medium-size;
                         wrap: word-wrap;
                     }
@@ -734,14 +746,14 @@ export component ReleasePage inherits Rectangle {
 
                         // The hero already holds the poster; beside the
                         // details it would be the same picture twice.
-                        if root.playing: Poster {
+                        if root.playing || !root.watchable: Poster {
                             source: root.poster;
                             loaded: root.poster-loaded;
                         }
 
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            max-width: 880px;
+                            max-width: root.reading-width;
                             spacing: Spacing.tight;
                             alignment: start;
 
@@ -760,16 +772,14 @@ export component ReleasePage inherits Rectangle {
 
                                 if root.score != "": Text {
                                     text: "★ " + root.score;
-                                    color: MaterialPalette.on-surface;
+                                    color: Tint.amber-ink;
                                     font-size: Typography.body-large-size;
                                     font-weight: 500;
                                     vertical-alignment: center;
                                 }
 
                                 Text {
-                                    text: root.year
-                                        + (root.episodes-label != "" ? " · " + root.episodes-label : "")
-                                        + (root.status != "" ? " · " + root.status : "");
+                                    text: root.facts;
                                     color: MaterialPalette.on-surface-variant;
                                     font-size: Typography.body-medium-size;
                                     vertical-alignment: center;
@@ -825,7 +835,7 @@ export component ReleasePage inherits Rectangle {
                                 min-height: description-measure.preferred-height;
                                 text: @markdown("\{root.description}");
                                 default-color: MaterialPalette.on-surface;
-                                default-font-size: 16px;
+                                default-font-size: description-measure.font-size;
                                 selectable: true;
                             }
 
@@ -838,12 +848,10 @@ export component ReleasePage inherits Rectangle {
                                 spacing: Spacing.small;
                                 padding-top: Spacing.small;
 
-                                TintPill {
+                                QuietButton {
                                     text: Tr.comments-title + (root.comment-count > 0 ? " · " + root.comment-count : "");
                                     icon: @image-url("../icons/comment.svg");
                                     has-icon: true;
-                                    wash: MaterialPalette.surface-container;
-                                    ink: MaterialPalette.on-surface;
                                     clicked => { root.open-comments(); }
                                 }
 
@@ -870,20 +878,22 @@ export component ReleasePage inherits Rectangle {
                                 picked(i) => { root.open-platform(i); }
                             }
 
-                            if root.videos.length > 0: VideoRow {
-                                heading: Tr.videos;
-                                items: root.videos;
-                                picked(i) => { root.open-video(i); }
-                            }
                         }
                     }
+                if !root.theatre && root.videos.length > 0: VideoRow {
+                    heading: Tr.videos;
+                    items: root.videos;
+                    picked(i) => { root.open-video(i); }
+                }
             }
         }
     }
 
     title-measure := Text {
+        x: 0px;
+        y: 0px;
         visible: false;
-        width: max(1px, page.width - 2 * Spacing.base);
+        width: max(1px, page.width - 2 * root.gutter);
         text: root.title;
         font-size: root.narrow ? 24px : 32px;
         font-weight: 600;
@@ -891,6 +901,8 @@ export component ReleasePage inherits Rectangle {
     }
 
     original-title-measure := Text {
+        x: 0px;
+        y: 0px;
         visible: false;
         width: title-measure.width;
         text: root.original-title;
@@ -902,10 +914,12 @@ export component ReleasePage inherits Rectangle {
     // padding and, while a poster stands beside it, the poster and the gap —
     // for its true height. Invisible.
     description-measure := Text {
+        x: 0px;
+        y: 0px;
         visible: false;
-        width: min(880px, max(1px, page.width - 2 * Spacing.base - (root.playing ? 150px + Spacing.base : 0px)));
+        width: min(root.reading-width, max(1px, page.width - 2 * root.gutter - (root.playing || !root.watchable ? 150px + Spacing.base : 0px)));
         text: root.description;
-        font-size: 16px;
+        font-size: root.width >= 1800px ? 18px : 16px;
         wrap: word-wrap;
     }
 

@@ -17,6 +17,7 @@
 mod adapt;
 mod bench;
 mod bookmarks;
+mod bulletins;
 mod channel_admin;
 mod collections;
 mod comments;
@@ -64,8 +65,8 @@ use anirust_extract::{Registry, ResolvedStream};
 use anirust_player::frames::UpscaleNetwork;
 use anirust_player::{
     Backend, Enhancement, FrameGeneration, MediaSource, Mlrt, Networks, PictureAdjust,
-    PlaybackState, Player, PlayerConfig, RifeInstall, RifeModel, TargetRate, Track, TrackKind,
-    UpscaleMode, UpscalePreset, UpscaleQuality,
+    PlaybackState, Player, PlayerConfig, RifeInstall, RifeModel, Status, TargetRate, Track,
+    TrackKind, UpscaleMode, UpscalePreset, UpscaleQuality,
 };
 
 use crate::home::HomeState;
@@ -149,6 +150,7 @@ fn main() -> Result<()> {
         window.set_runtime_compat(compat.gfx.as_str().into());
     }
     window.on_open_link(|url| release::open_in_browser(&url));
+    desktop::wire_picture_in_picture(&window);
     let prefs = Rc::new(Cell::new(preferences::Preferences::load()));
     let settings = Rc::new(Settings::from_preferences(prefs.get().player.in_force()));
     let engine = recommended_engine(gpus::vendors(), &settings.offered);
@@ -211,6 +213,7 @@ fn main() -> Result<()> {
         })),
         account,
         playing: Rc::new(RefCell::new(None)),
+        local_playback: RefCell::new(None),
         play_generation: Cell::new(0),
         torrent_start: RefCell::new(None),
         settings,
@@ -238,6 +241,7 @@ fn main() -> Result<()> {
     // Before anything is fetched: a restored session changes what the server
     // answers with, down to which episodes are marked watched.
     session::restore(&window, &app.account, &app.client, app.http.clone());
+    bulletins::wire(&window, &app);
 
     // A release id on the command line opens straight into it; otherwise the
     // client starts where a client should, on something to choose from.
@@ -296,6 +300,9 @@ struct App {
     /// The stream currently loaded, so the quality menu and the skip button
     /// act on what is playing rather than on what was resolved first.
     playing: Playing,
+    /// The saved file currently open locally, with the load counter before it:
+    /// the release stream it replaced must not show through as its progress.
+    local_playback: RefCell<Option<(String, u64)>>,
     play_generation: Cell<u64>,
     torrent_start: RefCell<Option<TorrentStart>>,
     settings: Rc<Settings>,
@@ -358,6 +365,27 @@ struct ActiveStream {
     stream: ResolvedStream,
     source: String,
     torrent: Option<TorrentTracks>,
+    /// The URL handed to mpv, how many files it had finished loading before
+    /// that, and the episode it belongs to. A poll of the file this replaced
+    /// must never be shown or written as this episode's progress.
+    opened: String,
+    file_loads_before: u64,
+    episode: i32,
+}
+
+impl ActiveStream {
+    fn owns(&self, status: &Status) -> bool {
+        status_is_current(status, &self.opened, self.file_loads_before)
+    }
+}
+
+fn status_is_current(status: &Status, opened: &str, file_loads_before: u64) -> bool {
+    let same_path = status.path.as_deref().is_some_and(|path| {
+        path == opened
+            || ((path.contains('\\') || opened.contains('\\'))
+                && path.replace('\\', "/") == opened.replace('\\', "/"))
+    });
+    status.loaded && status.file_loads > file_loads_before && same_path
 }
 
 struct TorrentTracks {
@@ -395,6 +423,13 @@ impl App {
         self.play_generation.set(generation);
         self.torrent_start.borrow_mut().take();
         self.playing.borrow_mut().take();
+        self.local_playback.borrow_mut().take();
+        self.settings.seek_resume.set(false);
+        self.settings.seek_target.set(None);
+        self.settings.seek_frame_mark.set(None);
+        self.settings.seek_since.set(None);
+        self.settings.pause_wanted.set(None);
+        self.settings.reset_sync();
         window.set_source_label("".into());
         generation
     }
@@ -1814,7 +1849,10 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
                 .and_then(|path| path.into_os_string().into_string().ok())
                 .map(MediaSource::new);
 
-            let load_failures = app.bridge.player().status().load_failures;
+            let status = app.bridge.player().status();
+            let load_failures = status.load_failures;
+            let file_loads_before = status.file_loads;
+            let opened = source.as_ref().map(|source| source.url.clone());
             let started = source.is_some_and(|source| app.bridge.play(source).is_ok());
             if !started {
                 tracing::warn!(path = %path.display(), "could not open saved episode");
@@ -1823,6 +1861,10 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
             }
 
             app.invalidate_play(&window);
+            *app.local_playback.borrow_mut() = opened.map(|url| (url, file_loads_before));
+            app.bridge
+                .player()
+                .later("start the saved episode", |player| player.set_paused(false));
             app.settings.local_load_failures.set(load_failures);
             app.settings.tracks_stale.set(true);
             window.set_download_playback_error(false);
@@ -1831,6 +1873,7 @@ fn wire_home(window: &MainWindow, app: &Rc<App>) {
             window.set_has_next(false);
             window.set_has_skip(false);
             window.set_has_video(false);
+            window.set_paused(false);
             window.set_position_text("0:00".into());
             window.set_duration_text("--:--".into());
             window.set_progress(0.0);
@@ -2410,7 +2453,14 @@ fn keep_playing(window: &MainWindow, app: &Rc<App>) -> Option<release::Then> {
         return None;
     }
     let player = app.bridge.player();
-    let at = player.position().filter(|at| !at.is_zero());
+    let status = player.status();
+    let at = app
+        .playing
+        .borrow()
+        .as_ref()
+        .filter(|active| active.episode == position && active.owns(&status))
+        .and(status.position)
+        .filter(|at| !at.is_zero());
     app.bridge.stop();
     let generation = app.invalidate_play(window);
     window.set_state("loading".into());
@@ -2493,6 +2543,12 @@ fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Dur
         // playing through that reads as a button that did nothing.
         app.bridge.stop();
     }
+    // `pause` belongs to mpv, not to a file: without clearing it, a new
+    // episode inherits a pause (or the paused seek of the last one) and sits
+    // still once it finishes loading.
+    app.bridge
+        .player()
+        .later("start the new episode", |player| player.set_paused(false));
 
     // Discord is told before the stream resolves, as the viewer already chose
     // what to watch: a status that only appears ten seconds later reads as a
@@ -2530,12 +2586,18 @@ fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Dur
     // connection, and the viewer should watch that happen in the player rather
     // than on a screen that appears to have ignored the click.
     window.set_has_video(false);
+    window.set_paused(false);
     window.set_state("loading".into());
     window.set_qualities(slint::ModelRc::new(slint::VecModel::from(Vec::<
         slint::SharedString,
     >::new())));
     window.set_has_skip(false);
     window.set_episode_failed(false);
+    window.set_position_text("0:00".into());
+    window.set_duration_text("--:--".into());
+    window.set_progress(0.0);
+    window.set_buffered(0.0);
+    window.set_quality_label("—".into());
     window.set_playing(true);
 
     let weak = window.as_weak();
@@ -2594,6 +2656,9 @@ fn play_at(window: &MainWindow, app: &Rc<App>, position: i32, resume: Option<Dur
                         quality: torrent.quality,
                         tracks: Arc::new(torrent.tracks),
                     }),
+                    opened: String::new(),
+                    file_loads_before: 0,
+                    episode: position,
                 };
                 if let Err(error) = start(&window, &app, active, resume) {
                     tracing::debug!(%error, "could not open TorrServer stream");
@@ -2685,6 +2750,18 @@ fn spawn_late_torrent(
                 state = ?status.state,
                 "late torrent status"
             );
+            let ordinary_loaded = app
+                .playing
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| active.episode == position && active.owns(&status));
+            if !ordinary_loaded {
+                tracing::debug!(
+                    position,
+                    "the ordinary stream has not loaded yet; leaving it be"
+                );
+                return;
+            }
             if matches!(status.state, PlaybackState::Idle | PlaybackState::Ended) {
                 tracing::debug!(position, state = ?status.state, "not switching with nothing to continue");
                 return;
@@ -2756,6 +2833,9 @@ fn spawn_late_torrent(
                     quality: playback.quality,
                     tracks: Arc::new(playback.tracks),
                 }),
+                opened: String::new(),
+                file_loads_before: 0,
+                episode: position,
             };
             if let Err(error) = start(&window, &app, active, Some(at)) {
                 tracing::debug!(%error, "could not switch to the TorrServer stream");
@@ -2996,6 +3076,9 @@ fn start_web(
                     web.source
                 },
                 torrent: None,
+                opened: String::new(),
+                file_loads_before: 0,
+                episode: 0,
             },
             resume,
         )
@@ -3015,7 +3098,7 @@ fn start_web(
 fn start(
     window: &MainWindow,
     app: &App,
-    active: ActiveStream,
+    mut active: ActiveStream,
     resume: Option<Duration>,
 ) -> Result<()> {
     let stream = &active.stream;
@@ -3037,6 +3120,9 @@ fn start(
     if let Some(at) = resume {
         source = source.start_at(at);
     }
+    active.opened = source.url.clone();
+    active.file_loads_before = app.bridge.player().status().file_loads;
+    active.episode = window.get_current_episode();
     app.bridge.play(source)?;
 
     window.set_qualities(slint::ModelRc::new(slint::VecModel::from(
@@ -3073,6 +3159,27 @@ impl ActiveStream {
             (false, true) => self.source.clone(),
             (false, false) => format!("{} · {quality}", self.source),
         }
+    }
+
+    /// The current rendition starting at `position`, for resuming this same
+    /// stream after a video processing error.
+    fn source_at(&self, quality: usize, position: Duration) -> Option<MediaSource> {
+        let variant = self
+            .stream
+            .variants
+            .get(quality)
+            .or_else(|| self.stream.best())?;
+        let (url, headers) = if self.torrent.is_some() {
+            (variant.url.clone(), self.stream.headers.clone())
+        } else {
+            relay::route(&variant.url, self.stream.headers.clone())
+        };
+        let mut source = MediaSource::new(url).headers(headers);
+        source.manual_tracks = self.torrent.is_some();
+        if position > Duration::ZERO {
+            source = source.start_at(position);
+        }
+        Some(source)
     }
 }
 
@@ -3344,9 +3451,18 @@ struct Settings {
     /// When the neural filters were last switched on, until they have been
     /// seen working or failing.
     filters_since: Cell<Option<std::time::Instant>>,
+    /// Whether the current enhancement has been confirmed to produce the
+    /// frame rate or size asked for; once it has, a later drop back to the
+    /// source's figures means the filter failed mid-episode.
+    filters_working: Cell<bool>,
+    /// Consecutive status ticks where confirmed working filters stopped
+    /// delivering.
+    filter_missing: Cell<u8>,
     /// Whether the line about TensorRT building an engine has been shown
     /// since the filters were last applied.
     engine_build_said: Cell<bool>,
+    /// Only a position from the same loaded file may be used for recovery.
+    recovery: Cell<Option<RecoveryPoint>>,
     /// The monitor's refresh rate as last told to mpv.
     display_fps: Cell<Option<f64>>,
     /// Whether to lower the load when frames drop, and the watch doing it.
@@ -3460,7 +3576,10 @@ impl Settings {
             runtime_offer: Cell::new(false),
             runtime_checks: RefCell::new(Default::default()),
             filters_since: Cell::new(None),
+            filters_working: Cell::new(false),
+            filter_missing: Cell::new(0),
             engine_build_said: Cell::new(false),
+            recovery: Cell::new(None),
             display_fps: Cell::new(None),
             adaptive: Cell::new(kept.adaptive),
             watch: RefCell::new(adapt::Watch::default()),
@@ -3801,6 +3920,8 @@ impl Settings {
         let wanted = owned.filter(|_| !enhancement.is_empty());
         self.filters_since
             .set(wanted.is_some().then(std::time::Instant::now));
+        self.filters_working.set(false);
+        self.filter_missing.set(0);
         self.engine_build_said.set(false);
         player.later("neural filters", move |player| {
             let networks = wanted.as_ref().map(|owned| match owned {
@@ -3838,6 +3959,44 @@ impl Settings {
         self.apply_generation(player);
         let preset = self.upscale();
         player.later("upscaling", move |player| player.set_upscale(preset));
+    }
+
+    /// Turns the menus' neural filters off and forgets any pending check.
+    fn clear_generation(&self) {
+        self.frame_rate.set(0);
+        self.neural_upscale.set(false);
+        self.filters_since.set(None);
+        self.filters_working.set(false);
+        self.filter_missing.set(0);
+        self.engine_build_said.set(false);
+        self.watch.borrow_mut().reset();
+    }
+
+    /// Turns the menus' neural filters off after a video processing failure.
+    ///
+    /// The player drops its filter and restores the decoder through
+    /// [`Self::apply_effects`]; the current stream and position are left to
+    /// the caller so playback can continue where it was. The preference is
+    /// updated too when settings are remembered, so the next start does not
+    /// ask for the same failing filter again.
+    fn disable_generation(
+        &self,
+        window: &MainWindow,
+        player: &Player,
+        prefs: &Cell<preferences::Preferences>,
+    ) {
+        self.clear_generation();
+        self.apply_effects(player);
+        window.set_frame_rate(0);
+        window.set_neural_upscale(false);
+
+        let mut all = prefs.get();
+        if all.player.remember {
+            all.player.frame_rate = 0;
+            all.player.neural_upscale = false;
+            prefs.set(all);
+            all.save();
+        }
     }
 }
 
@@ -4059,7 +4218,7 @@ fn step_delay(current: f64, direction: i32) -> f64 {
 /// step between.
 const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
-/// Sets the loudness, from a key, the wheel or the player's bar.
+/// Sets the loudness from a key or the player's bar.
 type SetVolume = dyn Fn(&MainWindow, i64);
 
 /// Puts a line on screen for a moment.
@@ -4334,36 +4493,53 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
     let weak = window.as_weak();
     window.on_set_quality(move |index| {
         let index = index.max(0) as usize;
-        let active = current.borrow();
-        let Some(active) = active.as_ref().filter(|active| active.torrent.is_none()) else {
-            return;
-        };
-        let stream = &active.stream;
-        let Some(variant) = stream.variants.get(index) else {
-            return;
-        };
-        chosen.quality.set(index);
+        let (label, opened, source, file_loads_before) = {
+            let active_guard = current.borrow();
+            let Some(active) = active_guard
+                .as_ref()
+                .filter(|active| active.torrent.is_none())
+            else {
+                return;
+            };
+            let stream = &active.stream;
+            let Some(variant) = stream.variants.get(index) else {
+                return;
+            };
+            chosen.quality.set(index);
 
-        let resume = player.status().position.unwrap_or_default();
-        let mut source = {
-            let (url, headers) = relay::route(&variant.url, stream.headers.clone());
-            MediaSource::new(&url).headers(
-                headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            let status = player.status();
+            let resume = status.position.unwrap_or_default();
+            let mut source = {
+                let (url, headers) = relay::route(&variant.url, stream.headers.clone());
+                MediaSource::new(&url).headers(
+                    headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                )
+            };
+            if resume > Duration::ZERO {
+                source = source.start_at(resume);
+            }
+            let opened = source.url.clone();
+            (
+                active.label(variant.height),
+                opened,
+                source,
+                status.file_loads,
             )
         };
-        if resume > Duration::ZERO {
-            source = source.start_at(resume);
-        }
 
         if let Err(error) = switch.play(source) {
-            tracing::warn!(%error, height = variant.height, "quality change failed");
+            tracing::warn!(%error, "quality change failed");
             return;
+        }
+        if let Some(active) = current.borrow_mut().as_mut() {
+            active.opened = opened;
+            active.file_loads_before = file_loads_before;
         }
         chosen.tracks_stale.set(true);
         if let Some(window) = weak.upgrade() {
-            window.set_source_label(active.label(variant.height).into());
+            window.set_source_label(label.into());
         }
     });
 
@@ -4415,7 +4591,7 @@ fn wire_player(window: &MainWindow, app: &Rc<App>) -> Rc<dyn Fn()> {
         );
     });
 
-    // Loudness from a key or the wheel, by a step, or from the player's bar,
+    // Loudness from a key, by a step, or from the player's bar,
     // outright: the same change either way, said on screen only for the
     // first two — the bar shows its own level.
     let set_volume: Rc<SetVolume> = {
@@ -5658,15 +5834,33 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) -> sl
             // still told the application is open, so the tick runs once more
             // below before returning.
             let status = window.get_playing().then(|| player.status());
+            // A snapshot from the file the last episode left behind is not
+            // this episode's progress. Its clock, bar and saved position are
+            // all stale until mpv has loaded the URL this playback opened.
+            let fresh = status.as_ref().is_some_and(|status| {
+                if window.get_screen() == "local-playback" {
+                    app.local_playback.borrow().as_ref().is_some_and(
+                        |(opened, file_loads_before)| {
+                            status_is_current(status, opened, *file_loads_before)
+                        },
+                    )
+                } else {
+                    app.playing
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|active| active.owns(status))
+                }
+            });
+            let shown = status.as_ref().filter(|_| fresh);
             power.update(
                 window.window(),
-                status.as_ref().is_some_and(|status| match status.state {
+                shown.is_some_and(|status| match status.state {
                     PlaybackState::Playing => true,
                     PlaybackState::Buffering => !player.is_paused().unwrap_or(false),
                     _ => false,
                 }),
             );
-            update_presence(&window, &app, status.as_ref());
+            update_presence(&window, &app, shown);
             // Before the return below: a settings page is read with nothing
             // playing as often as during an episode.
             show_controls(&window, &settings);
@@ -5676,12 +5870,21 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) -> sl
             if poll_torrent_start(&window, &app, &status) {
                 return;
             }
+            let generated = generated_fps(&status, &settings);
+            check_filters(&window, &app, &status, &settings, generated, fresh);
             if window.get_screen() == "local-playback"
                 && !status.loaded
                 && status.load_failures != settings.local_load_failures.get()
             {
                 window.invoke_close_player();
                 window.set_download_playback_error(true);
+                return;
+            }
+            if !fresh {
+                // The next episode is still loading: an ended flag from the
+                // file before must not suppress the next end-of-episode step.
+                was_ended.set(false);
+                bridge.set_advancing(false);
                 return;
             }
             let position = status.position.unwrap_or_default();
@@ -5753,8 +5956,6 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) -> sl
             // Say what is being produced, not just what arrived: with
             // upscaling on, the picture leaving the renderer is larger than
             // the source, and reporting the source would understate it.
-            let generated = generated_fps(&status, &settings);
-            check_filters(&window, &status, &settings, generated);
             explain_engine_build(&window, &settings);
             window.set_quality_label(
                 quality_label(
@@ -5813,9 +6014,15 @@ fn drive_status(window: &MainWindow, app: &Rc<App>, advance: Rc<dyn Fn()>) -> sl
 
             // Not while a seek is in flight: the position reported then is the
             // one being left behind, and writing it down would move a saved
-            // place backwards.
-            let episode_active =
-                app.playing.borrow().is_some() && app.torrent_start.borrow().is_none();
+            // place backwards. And only for the episode this stream opened:
+            // the UI may already name the next one while the old file's last
+            // snapshot is still around.
+            let episode_active = app
+                .playing
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| active.episode == window.get_current_episode())
+                && app.torrent_start.borrow().is_none();
             if window.get_screen() == "release" && episode_active && !scrubbing {
                 remember(&state, &client, &window, position, duration, &ticks);
             }
@@ -6043,33 +6250,15 @@ fn generated_fps(status: &anirust_player::Status, settings: &Settings) -> Option
     (out > source * 1.3).then_some(out)
 }
 
-/// Judges, once, whether the neural filters switched on are doing their
-/// work, and says on screen when they are not.
-///
-/// mpv drops a failed filter and plays on, so "on" is not "working": the
-/// rate and the size leaving the filters say which. A failure the script
-/// wrote down is told at once; otherwise vs-mlrt may still be compiling a
-/// network for the card, which holds the picture for ten seconds or more,
-/// so silence counts as failure only after a minute.
-fn check_filters(
-    window: &MainWindow,
+/// Whether the filters are still producing what the menus asked for: the
+/// generated frame rate and/or the doubled picture size.
+fn filters_producing(
     status: &anirust_player::Status,
     settings: &Settings,
+    enhancement: &Enhancement,
     generated: Option<f64>,
-) {
-    let Some(since) = settings.filters_since.get() else {
-        return;
-    };
-    // mpv's figures trail a change: right after one they still speak of the
-    // filters before.
-    if since.elapsed() < std::time::Duration::from_secs(3) || !status.loaded {
-        return;
-    }
-    let Some((_, source_h)) = status.video_size else {
-        return;
-    };
-    let ru = window.get_lang() == "ru";
-    let enhancement = settings.enhancement();
+) -> Option<bool> {
+    let (_, source_h) = status.video_size?;
     let upscale_fits = source_h <= settings.upscale_limit();
     let frames_work = enhancement.frames.is_none() || generated.is_some();
     let upscale_works = !enhancement.upscale
@@ -6077,14 +6266,125 @@ fn check_filters(
         || status
             .filtered_size
             .is_some_and(|(_, filtered_h)| filtered_h >= source_h * 3 / 2);
+    Some(frames_work && upscale_works)
+}
 
-    if frames_work && upscale_works {
+#[derive(Clone, Copy)]
+struct RecoveryPoint {
+    generation: u64,
+    file_loads: u64,
+    failures: u64,
+    position: Duration,
+}
+
+/// Watches the neural filters throughout playback: judges, once, whether the
+/// filters switched on are doing their work, and catches a processing failure
+/// later in the episode as well.
+///
+/// mpv drops a failed filter and plays on, or ends the file with an error
+/// when the picture pipeline itself fails. Either way the filters are turned
+/// off and playback continues on the same stream: when mpv is still playing
+/// that is all that is needed, and when the file was unloaded it is reopened
+/// at the same rendition and position without enhancement.
+fn check_filters(
+    window: &MainWindow,
+    app: &App,
+    status: &anirust_player::Status,
+    settings: &Settings,
+    generated: Option<f64>,
+    fresh: bool,
+) {
+    let enhancement = settings.enhancement();
+    let generation = app.play_generation.get();
+    let previous = settings
+        .recovery
+        .get()
+        .filter(|point| point.generation == generation && point.file_loads == status.file_loads);
+    if !fresh {
+        // The idle snapshot can arrive one poll before mpv's error event.
+        if !enhancement.is_empty()
+            && !status.loaded
+            && let Some(point) = previous
+            && point.failures != status.load_failures
+            && (app
+                .playing
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| point.file_loads > active.file_loads_before)
+                || app.local_playback.borrow().is_some())
+            && app.torrent_start.borrow().is_none()
+        {
+            settings.recovery.set(None);
+            let note = anirust_player::frames::last_error();
+            fail_filters(
+                window,
+                app,
+                status,
+                settings,
+                note.as_deref(),
+                Some(point.position),
+            );
+        }
+        return;
+    }
+    settings.recovery.set(Some(RecoveryPoint {
+        generation,
+        file_loads: status.file_loads,
+        failures: status.load_failures,
+        position: status
+            .position
+            .or_else(|| previous.map(|p| p.position))
+            .unwrap_or_default(),
+    }));
+    if enhancement.is_empty() {
+        return;
+    }
+
+    let Some(since) = settings.filters_since.get() else {
+        if let Some(note) = anirust_player::frames::last_error() {
+            fail_filters(window, app, status, settings, Some(&note), None);
+            return;
+        }
+        // Confirmed filters that stop producing the frame rate or size they
+        // were chosen for have been dropped by mpv. Require a few ticks while
+        // playing, so a transient reconfigure or a stall is not mistaken for
+        // a processing failure.
+        if settings.filters_working.get() && status.loaded && status.state == PlaybackState::Playing
+        {
+            if filters_producing(status, settings, &enhancement, generated) != Some(false) {
+                settings.filter_missing.set(0);
+            } else {
+                let missing = settings.filter_missing.get().saturating_add(1);
+                settings.filter_missing.set(missing);
+                if missing >= 4 {
+                    fail_filters(window, app, status, settings, None, None);
+                }
+            }
+        }
+        return;
+    };
+
+    // mpv's figures trail a change: right after one they still speak of the
+    // filters before.
+    if since.elapsed() < Duration::from_secs(3) {
+        return;
+    }
+    let Some((_, source_h)) = status.video_size else {
+        return;
+    };
+    if filters_producing(status, settings, &enhancement, generated) == Some(true) {
         tracing::info!(?generated, "the neural filters are working");
         settings.filters_since.set(None);
-        if enhancement.upscale && !upscale_fits {
+        settings.filters_working.set(true);
+        settings.filter_missing.set(0);
+        if enhancement.upscale && source_h > settings.upscale_limit() {
             show_hint(
                 window,
-                upscale_too_tall(source_h, settings.upscale_limit(), ru),
+                upscale_too_tall(
+                    source_h,
+                    settings.upscale_limit(),
+                    window.get_lang() == "ru",
+                ),
             );
         }
         return;
@@ -6096,18 +6396,105 @@ fn check_filters(
     // a new size or network — minutes, once — or a load the card cannot
     // carry, so it is given time before anything is said.
     let grace = if settings.on_mlrt() { 300 } else { 6 };
-    if note.is_none() && since.elapsed() < std::time::Duration::from_secs(grace) {
+    if note.is_none() && since.elapsed() < Duration::from_secs(grace) {
         return;
     }
-    settings.filters_since.set(None);
+    fail_filters(window, app, status, settings, note.as_deref(), None);
+}
+
+/// Turns the neural filters off and reports why, optionally reopening the
+/// same stream where it stopped when mpv unloaded it on the error.
+fn fail_filters(
+    window: &MainWindow,
+    app: &App,
+    status: &anirust_player::Status,
+    settings: &Settings,
+    note: Option<&str>,
+    restart: Option<Duration>,
+) {
+    let player = app.bridge.player();
+    let ru = window.get_lang() == "ru";
+    let backend = settings.backend();
+    let mlrt = settings.on_mlrt();
     tracing::warn!(
-        note = note.as_deref().unwrap_or("none"),
-        "the neural filters did not start"
+        note = note.unwrap_or("none"),
+        ?restart,
+        "the neural filters failed; disabling enhancement"
     );
-    show_hint(
-        window,
-        filters_failed(note.as_deref(), settings.backend(), settings.on_mlrt(), ru),
-    );
+    settings.disable_generation(window, player, &app.prefs);
+    show_hint(window, filters_failed(note, backend, mlrt, ru));
+    if let Some(position) = restart {
+        restart_after_failure(app, settings, status, position);
+    }
+}
+
+/// Continues the stream that failed in the same rendition and at the same
+/// position, now without neural enhancement.
+fn restart_after_failure(
+    app: &App,
+    settings: &Settings,
+    status: &anirust_player::Status,
+    position: Duration,
+) {
+    let local = app
+        .local_playback
+        .borrow()
+        .as_ref()
+        .map(|(path, _)| path.clone());
+    let (source, torrent_url) = if let Some(path) = local {
+        (MediaSource::new(path).start_at(position), None)
+    } else {
+        let mut playing = app.playing.borrow_mut();
+        let Some(active) = playing.as_mut() else {
+            return;
+        };
+        let quality = settings.quality.get();
+        let Some(source) = active.source_at(quality, position) else {
+            tracing::warn!(quality, "no rendition left to resume playback with");
+            return;
+        };
+        let torrent_url = active.torrent.as_ref().map(|_| source.url.clone());
+        // The reopened file replaces the one that failed: progress and
+        // title ownership must point at the new load, as `start` sets them.
+        active.opened = source.url.clone();
+        active.file_loads_before = status.file_loads;
+        (source, torrent_url)
+    };
+
+    if let Err(error) = app.bridge.play(source) {
+        tracing::warn!(%error, "could not reopen the stream after a processing error");
+        return;
+    }
+    if settings.seek_resume.get() {
+        app.bridge
+            .player()
+            .later("resume after failed seek", |player| {
+                player.set_paused(false)
+            });
+    }
+    if let Some((_, loads)) = app.local_playback.borrow_mut().as_mut() {
+        *loads = status.file_loads;
+        settings.local_load_failures.set(status.load_failures);
+    }
+    if let Some(url) = torrent_url {
+        *app.torrent_start.borrow_mut() = Some(TorrentStart {
+            url,
+            fallback: None,
+            resume: (position > Duration::ZERO).then_some(position),
+            history: None,
+            file_loads: status.file_loads,
+            load_failures: status.load_failures,
+            opened_at: Instant::now(),
+            applying_tracks: false,
+            pause_after_load: false,
+        });
+    }
+    settings.tracks_stale.set(true);
+    settings.reset_sync();
+    settings.seek_resume.set(false);
+    settings.seek_since.set(None);
+    settings.pause_wanted.set(None);
+    settings.watch.borrow_mut().reset();
 }
 
 /// Why neural upscaling leaves this source alone.
@@ -6288,6 +6675,129 @@ fn release_id_from_args() -> Result<Option<i64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_processing_failure_clears_the_neural_menus_and_pending_check() {
+        let kept = preferences::PlayerPreferences {
+            frame_rate: adapt::RATE_SIXTY,
+            neural_upscale: true,
+            ..Default::default()
+        };
+        let settings = Settings::from_preferences(kept);
+        assert!(!settings.enhancement().is_empty());
+        settings.filters_since.set(Some(Instant::now()));
+        settings.filters_working.set(true);
+        settings.filter_missing.set(3);
+        settings.engine_build_said.set(true);
+
+        settings.clear_generation();
+
+        assert_eq!(settings.frame_rate.get(), 0);
+        assert!(!settings.neural_upscale.get());
+        assert!(settings.enhancement().is_empty());
+        assert!(settings.filters_since.get().is_none());
+        assert!(!settings.filters_working.get());
+        assert_eq!(settings.filter_missing.get(), 0);
+        assert!(!settings.engine_build_said.get());
+    }
+
+    #[test]
+    fn a_processing_fallback_resumes_the_same_rendition_at_the_same_position() {
+        use std::collections::BTreeMap;
+
+        use anirust_extract::{StreamKind, StreamVariant};
+
+        let stream = ResolvedStream {
+            variants: vec![
+                StreamVariant {
+                    height: 1080,
+                    url: "https://cdn.example/1080.m3u8".into(),
+                    kind: StreamKind::Hls,
+                },
+                StreamVariant {
+                    height: 720,
+                    url: "https://cdn.example/720.m3u8".into(),
+                    kind: StreamKind::Hls,
+                },
+            ],
+            headers: BTreeMap::from([
+                ("Referer".to_owned(), "https://host/".to_owned()),
+                ("User-Agent".to_owned(), "AniRust test".to_owned()),
+            ]),
+            ..ResolvedStream::default()
+        };
+        let active = ActiveStream {
+            stream,
+            source: "AniLibria".into(),
+            torrent: None,
+            opened: "https://cdn.example/720.m3u8".into(),
+            file_loads_before: 0,
+            episode: 1,
+        };
+
+        let resumed = active
+            .source_at(1, Duration::from_secs(37))
+            .expect("the selected rendition");
+        assert_eq!(resumed.url, "https://cdn.example/720.m3u8");
+        assert_eq!(resumed.start_at, Some(Duration::from_secs(37)));
+        assert_eq!(
+            resumed.headers.get("Referer").map(String::as_str),
+            Some("https://host/")
+        );
+        assert_eq!(
+            resumed.headers.get("User-Agent").map(String::as_str),
+            Some("AniRust test")
+        );
+        assert!(!resumed.manual_tracks);
+
+        let from_start = active.source_at(0, Duration::ZERO).unwrap();
+        assert_eq!(from_start.url, "https://cdn.example/1080.m3u8");
+        assert_eq!(from_start.start_at, None);
+        // An index beyond the list still gives a rendition instead of
+        // dropping playback.
+        assert_eq!(
+            active.source_at(9, Duration::from_secs(5)).unwrap().url,
+            "https://cdn.example/1080.m3u8"
+        );
+    }
+
+    #[test]
+    fn a_status_from_the_previous_file_is_not_current() {
+        let status = |loaded: bool, path: Option<&str>, file_loads: u64| Status {
+            loaded,
+            path: path.map(str::to_owned),
+            file_loads,
+            ..Status::default()
+        };
+        assert!(!status_is_current(
+            &status(true, Some("http://old"), 4),
+            "http://new",
+            4
+        ));
+        // Reopening the same URL has not loaded this playback until the
+        // completed-load counter moves past where it started.
+        assert!(!status_is_current(
+            &status(true, Some("http://new"), 4),
+            "http://new",
+            4
+        ));
+        assert!(!status_is_current(
+            &status(false, Some("http://new"), 5),
+            "http://new",
+            4
+        ));
+        assert!(status_is_current(
+            &status(true, Some("http://new"), 5),
+            "http://new",
+            4
+        ));
+        // mpv may normalize a Windows file path's separators.
+        assert!(status_is_current(
+            &status(true, Some(r"C:\shows\ep.mkv"), 5),
+            "C:/shows/ep.mkv",
+            4
+        ));
+    }
 
     #[test]
     fn an_engine_update_key_separates_engines_and_versions() {

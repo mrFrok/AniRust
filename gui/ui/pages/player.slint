@@ -109,6 +109,8 @@ export component PlayerPage inherits Rectangle {
     in property <[string]> audio-tracks: [];
     in property <int> audio-track: 0;
     in property <bool> fullscreen: false;
+    in property <bool> pip;
+    callback toggle-pip();
     /// Filling the window, with the release screen stepped aside.
     in property <bool> theatre: false;
 
@@ -121,9 +123,8 @@ export component PlayerPage inherits Rectangle {
     callback pointer-hidden(length, length);
     callback seek-fraction(float);
     callback seek-relative(float);
-    /// Loudness set outright, from the bar; by a step, from the wheel.
+    /// Loudness set directly from the bar.
     callback set-volume(int);
-    callback adjust-volume(int);
     callback toggle-muted();
     callback skip-opening(bool);
     callback previous-episode();
@@ -374,12 +375,6 @@ export component PlayerPage inherits Rectangle {
             // toggling playback.
             if (root.sheet != "") { root.sheet = ""; } else { root.toggle-pause(); }
         }
-        // The wheel over the picture is loudness, as in desktop players.
-        scroll-event(event) => {
-            if (root.sheet != "" || event.delta-y == 0) { return reject; }
-            root.adjust-volume(event.delta-y > 0 ? 5 : -5);
-            return accept;
-        }
     }
 
     linger := Timer {
@@ -435,7 +430,8 @@ export component PlayerPage inherits Rectangle {
                     : @image-url("../icons/close.svg");
                 accessible-label: root.theatre || root.local-file ? Tr.back : Tr.close;
                 clicked => {
-                    if (root.theatre && !root.local-file) { root.toggle-theatre(); } else { root.close(); }
+                    if root.pip { root.toggle-pip(); }
+                    else if (root.theatre && !root.local-file) { root.toggle-theatre(); } else { root.close(); }
                 }
             }
 
@@ -462,7 +458,7 @@ export component PlayerPage inherits Rectangle {
                 }
             }
 
-            if root.has-video: VerticalLayout {
+            if root.has-video && !root.pip: VerticalLayout {
                 spacing: 1px;
                 alignment: center;
 
@@ -482,6 +478,13 @@ export component PlayerPage inherits Rectangle {
                     font-size: Typography.label-medium-size;
                     horizontal-alignment: right;
                 }
+            }
+            if !root.fullscreen: IconButton {
+                icon: @image-url("../icons/pip.svg");
+                accessible-label: Tr.player-pip;
+                accessible-checkable: true;
+                accessible-checked: root.pip;
+                clicked => { root.toggle-pip(); }
             }
         }
     }
@@ -642,7 +645,7 @@ export component PlayerPage inherits Rectangle {
                 // Taller or shorter, which is a different request from
                 // filling the screen — so a different glyph from the corner
                 // brackets beside it.
-                if !root.local-file: IconButton {
+                if !root.local-file && !root.pip: IconButton {
                     icon: root.theatre
                         ? @image-url("../icons/collapse.svg")
                         : @image-url("../icons/expand.svg");

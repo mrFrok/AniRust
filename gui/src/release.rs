@@ -495,10 +495,16 @@ fn show_release(window: &MainWindow, release: &Release) {
     window.set_release_rateable(!release.is_unreleased());
     window.set_release_watchable(!release.is_unreleased());
     window.set_release_note(anirust_api::plain_text(&release.note).into());
-    window.set_release_episodes_label(
-        format!("{}/{}", release.episodes_released, release.episodes_total).into(),
-    );
+    window.set_release_episodes_label(episode_count(release).into());
     show_account_view(window, release);
+}
+
+pub(crate) fn episode_count(release: &Release) -> String {
+    match (release.episodes_released, release.episodes_total) {
+        (0, 0) => String::new(),
+        (released, 0) => released.to_string(),
+        (released, total) => format!("{released}/{total}"),
+    }
 }
 
 /// The franchise's other releases, as chips under the description.
@@ -823,7 +829,7 @@ pub fn open_in_browser(url: &str) {
         Err(std::io::Error::other("no browser opener on this platform"));
 
     if let Err(error) = opened {
-        tracing::warn!(%error, url, "the browser could not be opened");
+        tracing::warn!(%error, "the browser could not be opened");
     }
 }
 

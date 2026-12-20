@@ -399,6 +399,7 @@ pub fn change_password(cx: &Context<'_>, current: String, new: String) {
             if step.code == 0 && !step.token.trim().is_empty() {
                 client.set_token(Some(step.token.clone()));
                 session::remember(session.borrow().id, &step.token);
+                window.invoke_refresh_bulletins(true);
             }
         },
     );

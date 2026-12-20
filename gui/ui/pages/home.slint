@@ -15,8 +15,7 @@ import { MaterialPalette, FilterChip, CircularProgressIndicator, IconButton, Bad
 import { Typography } from "../globals/typography.slint";
 import { Shape, Spacing } from "../globals/shape.slint";
 import { Tr } from "../globals/tr.slint";
-import { Tint } from "../globals/tint.slint";
-import { ReleaseCard, CollectionItem, PersonItem } from "../structs.slint";
+import { ReleaseCard, CollectionItem, PersonItem, BulletinItem } from "../structs.slint";
 import { PersonChip } from "../components/person-chip.slint";
 import { PosterCard } from "../components/release-cards.slint";
 import { QuietButton } from "../components/quiet-button.slint";
@@ -218,6 +217,14 @@ export component HomePage inherits Rectangle {
     in property <[ReleaseCard]> results;
     /// Whether the grid is showing search results rather than a tab.
     in property <bool> searching: false;
+    in property <[BulletinItem]> bulletins;
+    in-out property <string> bulletin-message;
+    callback bulletin-action(int, int);
+    private property <int> bulletin-index;
+    changed bulletins => {
+        if root.bulletin-index >= root.bulletins.length { root.bulletin-index = 0; }
+        root.bulletin-message = "";
+    }
     in property <bool> loading: false;
     in property <bool> load-failed: false;
     callback retry-load();
@@ -236,11 +243,8 @@ export component HomePage inherits Rectangle {
     /// Shown instead of the grid when there is a reason it is empty.
     in property <string> notice;
     in property <bool> signed-in: false;
-    /// Enough room for the page title beside the search and for the featured
-    /// release to put the poster next to its words. Decided by the window,
-    /// not measured here: a page reading its own width is a layout loop.
+    /// Enough room for the page title beside the search.
     in property <bool> wide: false;
-    in property <bool> feature-first;
     in property <string> account-name;
     in property <image> avatar;
     in property <bool> avatar-loaded: false;
@@ -306,9 +310,6 @@ export component HomePage inherits Rectangle {
     /// Page edges grow with the card, so a wide screen gets air rather than
     /// more cards. Derived from the card width, which comes from outside.
     property <length> page-padding: root.wide ? Spacing.loose : Spacing.page;
-    property <bool> featured: root.feature-first && !root.searching
-        && !root.collection-open && !root.chips-are-days && root.results.length > 0;
-    property <length> featured-height: root.wide ? 224px : 188px;
     property <bool> genres-open: false;
     changed heading => { root.genres-open = false; }
 
@@ -338,9 +339,7 @@ export component HomePage inherits Rectangle {
             }
 
             search := SearchField {
-                // Take the navigation rail into account when centering the
-                // search in the window. On compact screens give it the free space.
-                property <length> center: (parent.width - Spacing.navigation-rail) / 2;
+                property <length> center: parent.width / 2;
                 property <length> clearance: root.page-padding + Spacing.small;
                 width: root.wide
                     ? min(560px, 2 * max(0px, min(self.center - self.clearance - 144px,
@@ -368,6 +367,7 @@ export component HomePage inherits Rectangle {
 
                         RoundIconButton {
                             icon: @image-url("../icons/bell.svg");
+                            show-outline: false;
                             tooltip: Tr.notifications;
                             clicked => { root.open-notifications(); }
                         }
@@ -387,6 +387,7 @@ export component HomePage inherits Rectangle {
 
                     RoundIconButton {
                         icon: @image-url("../icons/dice.svg");
+                        show-outline: false;
                         tooltip: Tr.random-release;
                         clicked => { root.open-random(); }
                     }
@@ -453,17 +454,86 @@ export component HomePage inherits Rectangle {
             }
         }
 
-        // ---- tabs --------------------------------------------------------
-        //
-        // Hidden while searching: the tabs name a part of the catalogue, and a
-        // search is not one of them.
-        //
-        // The bar divides its width evenly between the tabs and draws its
-        // indicator under one division, so every tab needs a division wide
-        // enough for its label. Eight tabs do not get that from a narrow
-        // window; there the bar keeps its comfortable width and scrolls
-        // sideways under a fixed viewport rather than letting labels run into
-        // each other.
+        if root.bulletins.length > 0 && !root.searching && !root.collection-open: Rectangle {
+            height: announcement.height + 8px;
+            announcement := Rectangle {
+                property <BulletinItem> item: root.bulletins[root.bulletin-index];
+                property <bool> inline-action: root.wide && self.item.actions.length == 1;
+                x: root.page-padding;
+                y: 0;
+                width: parent.width - 2 * root.page-padding;
+                height: content.preferred-height;
+                background: MaterialPalette.surface-container-low;
+                border-radius: Shape.medium;
+                content := HorizontalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    if announcement.item.art.width > 0: Image {
+                        width: 56px;
+                        height: 56px;
+                        cross-axis-self-alignment: center;
+                        source: announcement.item.art;
+                        image-fit: contain;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 8px;
+                        alignment: center;
+                        if announcement.item.title != "": Text {
+                            text: announcement.item.title;
+                            font-size: 18px;
+                            font-weight: 600;
+                            color: MaterialPalette.on-surface;
+                            overflow: elide;
+                        }
+                        if announcement.item.body != "" || root.bulletin-message != "": Text {
+                            text: root.bulletin-message != "" ? root.bulletin-message : announcement.item.body;
+                            font-size: 14px;
+                            color: MaterialPalette.on-surface-variant;
+                            wrap: word-wrap;
+                            max-lines: 4;
+                        }
+                        if !announcement.inline-action && announcement.item.actions.length > 0: HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            for label[i] in announcement.item.actions: TintPill {
+                                text: label == "" ? Tr.open-release : label;
+                                inner-height: 36px;
+                                ink: i == 0 ? MaterialPalette.on-primary : MaterialPalette.on-surface;
+                                wash: i == 0 ? MaterialPalette.primary : MaterialPalette.surface-container;
+                                clicked => { root.bulletin-action(root.bulletin-index, i); }
+                            }
+                        }
+                    }
+                    if announcement.inline-action: TintPill {
+                        cross-axis-self-alignment: center;
+                        text: announcement.item.actions[0] == "" ? Tr.open-release : announcement.item.actions[0];
+                        inner-height: 40px;
+                        ink: announcement.item.recap ? MaterialPalette.on-primary : MaterialPalette.on-surface;
+                        wash: announcement.item.recap ? MaterialPalette.primary : MaterialPalette.surface-container-high;
+                        clicked => { root.bulletin-action(root.bulletin-index, 0); }
+                    }
+                    if root.bulletins.length > 1: QuietButton {
+                        cross-axis-self-alignment: center;
+                        text: (root.bulletin-index + 1) + " / " + root.bulletins.length;
+                        has-icon: true;
+                        icon: @image-url("../icons/chevron.svg");
+                        clicked => {
+                            root.bulletin-index = mod(root.bulletin-index + 1, root.bulletins.length);
+                            root.bulletin-message = "";
+                        }
+                    }
+                    if announcement.item.dismissible: RoundIconButton {
+                        cross-axis-self-alignment: center;
+                        icon: @image-url("../icons/close.svg");
+                        tooltip: Tr.close;
+                        show-outline: false;
+                        clicked => { root.bulletin-action(root.bulletin-index, -1); }
+                    }
+                }
+            }
+        }
+
         if root.collection-open: VerticalLayout {
             padding-left: Spacing.base;
             padding-right: Spacing.base;
@@ -690,119 +760,8 @@ export component HomePage inherits Rectangle {
                 }
             }
 
-            if root.featured: Rectangle {
-                x: root.page-padding;
-                y: Spacing.base;
-                width: grid.visible-width - 2 * root.page-padding;
-                height: root.featured-height;
-                border-radius: Shape.extra-large;
-                clip: true;
-                background: MaterialPalette.surface-container-low;
-                border-width: 1px;
-                border-color: MaterialPalette.outline-variant;
-
-                if root.results[0].poster-loaded: Image {
-                    source: root.results[0].poster;
-                    image-fit: cover;
-                    width: 100%;
-                    height: 100%;
-                    opacity: 0.35;
-                }
-
-                Rectangle {
-                    background: @linear-gradient(90deg,
-                        MaterialPalette.surface-container-low 0%,
-                        MaterialPalette.surface-container-low.with-alpha(0.84) 42%,
-                        MaterialPalette.surface-container-low.with-alpha(0.2) 100%);
-                }
-
-                HorizontalLayout {
-                    padding: root.wide ? 24px : 20px;
-                    spacing: Spacing.comfortable;
-
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        alignment: center;
-                        spacing: 8px;
-
-                        if root.results[0].score != "": Text {
-                            text: "★ " + root.results[0].score;
-                            color: Tint.amber-ink;
-                            font-size: 14px;
-                            font-weight: 600;
-                        }
-
-                        Text {
-                            text: root.results[0].title;
-                            color: MaterialPalette.on-surface;
-                            font-size: root.wide ? 28px : 22px;
-                            font-weight: 600;
-                            wrap: word-wrap;
-                            max-lines: 2;
-                            overflow: elide;
-                        }
-
-                        Text {
-                            text: root.results[0].subtitle;
-                            color: MaterialPalette.on-surface-variant;
-                            font-size: 14px;
-                            overflow: elide;
-                        }
-
-                        HorizontalLayout {
-                            padding-top: 8px;
-                            alignment: start;
-
-                             TintPill {
-                                 text: Tr.open-release;
-                                 trailing: @image-url("../icons/chevron.svg");
-                                wash: MaterialPalette.primary;
-                                ink: MaterialPalette.on-primary;
-                                inner-height: 48px;
-                                clicked => { root.open-release(0); }
-                            }
-                        }
-                    }
-
-                    VerticalLayout {
-                        alignment: center;
-
-                        Rectangle {
-                            width: root.wide ? 112px : 92px;
-                            height: root.wide ? 168px : 138px;
-                            border-radius: Shape.poster;
-                            clip: true;
-                            background: MaterialPalette.surface-container-high;
-                            drop-shadow-blur: 24px;
-                            drop-shadow-color: #00000040;
-
-                            if root.results[0].poster-loaded: Image {
-                                source: root.results[0].poster;
-                                image-fit: cover;
-                                width: 100%;
-                                height: 100%;
-                            }
-
-                            if !root.results[0].poster-loaded: Image {
-                                source: @image-url("../icons/poster.svg");
-                                colorize: MaterialPalette.on-surface-variant.with-alpha(0.35);
-                                width: 32px;
-                                height: 32px;
-                            }
-                        }
-                    }
-                }
-
-                // Anywhere but the button opens the release too.
-                TouchArea {
-                    z: -1;
-                    mouse-cursor: pointer;
-                    clicked => { root.open-release(0); }
-                }
-            }
-
             wall := FlexboxLayout {
-                y: root.featured ? Spacing.base + root.featured-height + root.gutter : root.gutter;
+                y: root.gutter;
                 width: grid.visible-width;
                 height: self.preferred-height;
                 padding-left: root.page-padding;
@@ -812,9 +771,8 @@ export component HomePage inherits Rectangle {
                 alignment: start;
                 spacing: root.gutter;
 
-                for row in root.results.length - (root.featured ? 1 : 0): PosterCard {
-                    property <int> index: row + (root.featured ? 1 : 0);
-                    card: root.results[self.index];
+                for item[index] in root.results: PosterCard {
+                    card: item;
                     width: root.card-width;
                     height: root.card-height;
                     changed has-focus => {
@@ -825,7 +783,7 @@ export component HomePage inherits Rectangle {
                                 min(0px, grid.visible-height - grid.content-height), 0px);
                         }
                     }
-                    clicked => { root.open-release(self.index); }
+                    clicked => { root.open-release(index); }
                 }
             }
 
